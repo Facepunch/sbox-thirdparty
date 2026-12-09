@@ -1,0 +1,61 @@
+# dotnet-runtime
+
+A from-source build of [dotnet/runtime](https://github.com/dotnet/runtime) at tag `v11.0.1`,
+with the patch series in this folder applied, laid out as a .NET root for sbox's
+`game/bin/dotnet`. Local Windows builds only; nothing here is built by a workflow or shipped.
+
+The patches are `*.patch` files from `git format-patch`, applied in file name order with
+`git am --3way`. There are none yet, so the build is stock 11.0.1.
+
+## Building
+
+Needs Visual Studio with the C++ workload (CMake and Ninja come from it), Python 3, and a
+dotnet/runtime clone at a short path such as `C:\rt\runtime`. The build has paths close to 260
+characters and Windows long paths may be off. Its global.json SDK is fetched into the clone's
+`.dotnet`.
+
+```powershell
+.\Build-Runtime.ps1 -RuntimeRepo C:\rt\runtime -OutputDir C:\src\sbox\game\bin\dotnet -PythonDir C:\tools\python
+```
+
+This checks out the tag, applies the patches, builds `clr+libs+packs+host` in Release, and
+replaces each `-OutputDir` with `host\`, `shared\Microsoft.NETCore.App\11.0.1\` and `dotnet.exe`
+from the runtime archive the build makes. The clone must have no uncommitted changes.
+`-SkipCheckout` rebuilds the tree as it is, `-SkipBuild` only lays out the last build.
+`sbox-runtime.txt` in the layout records the commit, the patches and the build arguments.
+
+The script runs `eng\common\build.ps1` itself rather than `build.cmd`, because `build.cmd`
+refuses to start unless Windows long paths are enabled. It passes the arguments `build.cmd`
+would, plus three versioning properties:
+
+- `StabilizePackageVersion=true`. Without it the framework is `11.0.1-servicing.*`, a
+  prerelease, which an app targeting 11.0.0 won't roll forward to while a release is beside it.
+- `DotNetUseShippingVersions=true`. Without it the binaries get a dev build's file version
+  (42.42.42.42424) and CoreLib's informational version has no commit (`11.0.1-dev`). With it
+  that's `11.0.1-dev.<date>.1+<commit>`, which sbox logs at startup to show which runtime it got.
+- `DeterministicTimestamp`, the tag's commit time, which those versions are made from.
+
+It doesn't pass `OfficialBuildId`, which would also turn on steps meant for Microsoft's
+official builds.
+
+## Using it
+
+sbox's launchers (`sbox.exe`, `sbox-dev.exe` and the others in `game/`) use `game/bin/dotnet`
+when it's there, and the installed .NET when it isn't. Engine startup logs which one it got,
+under `[Runtime]`. A managed rebuild leaves `game/bin/dotnet` alone.
+
+Tests run on the runtime of the `dotnet` that runs them. `New-DotnetRoot.ps1` copies an SDK
+install and swaps this build in for its runtime and host; put that root first on `PATH` and in
+`DOTNET_ROOT` to run sbox's tests on it.
+
+```powershell
+.\New-DotnetRoot.ps1 -SdkRoot C:\tools\dotnet -Layout C:\src\sbox\game\bin\dotnet -OutputDir C:\rt\dotnet-local
+```
+
+## Adding a patch
+
+Commit the change in the runtime clone on top of the tag, then export the series here:
+
+```powershell
+git -C C:\rt\runtime format-patch v11.0.1..HEAD -o <this folder>
+```
