@@ -96,6 +96,8 @@ if ( -not $SkipCheckout )
 
 $commit = Invoke-Git rev-parse HEAD
 $described = Invoke-Git describe --tags --always HEAD
+# What the layout records as applied: the patch files, or with -SkipCheckout, when none were applied here, what the tree has over the tag
+$series = if ( $SkipCheckout ) { @( Invoke-Git log --reverse --format=%s "refs/tags/$Tag..HEAD" ) } else { @( $patches | ForEach-Object Name ) }
 # The tag commit's time in UTC, in the one form both Arcade and NuGet's pack read
 $tagDate = ([DateTimeOffset]::FromUnixTimeSeconds( [long](Invoke-Git log -1 --format=%ct "refs/tags/$Tag^{commit}") )).UtcDateTime.ToString( "yyyy-MM-ddTHH:mm:ssZ", [Globalization.CultureInfo]::InvariantCulture )
 
@@ -180,8 +182,8 @@ try
 		"dotnet/runtime $described"
 		"commit $commit"
 		"tag $Tag"
-		"patches $($patches.Count)"
-		$patches | ForEach-Object { "  $($_.Name)" }
+		"patches $($series.Count)$(if ( $SkipCheckout ) { ' (the commits on the tree as built)' })"
+		$series | ForEach-Object { "  $_" }
 		"build $buildCommand"
 		"archive $($archive.Name)"
 		"Microsoft.NETCore.App $version"
