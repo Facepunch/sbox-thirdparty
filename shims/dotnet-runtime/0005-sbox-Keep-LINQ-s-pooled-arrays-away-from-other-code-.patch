@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 14:24:46 +0000
+Subject: sbox: Keep LINQ's pooled arrays away from other code's CopyTo
+
+Concat's ToArray over sources that aren't all collections, and the single selector SelectMany's ToArray
+and ToList, build in a SegmentedArrayBuilder. Its AddRange copies an ICollection<T> it can't get a span
+from with CopyTo, straight into an array rented from ArrayPool<T>.Shared. That CopyTo can be anyone's: a
+collection can keep the array and share it with whoever rents it after the builder returns it, or write
+fewer elements than Count said and leave the previous renter's data in the result. A framework
+collection does the latter too when another thread shrinks it between Count and CopyTo.
+
+These operators now add each source with AddRangeWithoutCopyTo. An exact T[] or List<T> still goes to
+AddRange, which copies it from its span, and a sequence that isn't an ICollection<T> is still
+enumerated. Any other ICollection<T>, framework or not, copies itself into a new zeroed array that holds
+nothing else, and the builder copies from that array's span. No array of the builder's reaches a CopyTo,
+and what a CopyTo leaves unwritten is default rather than another renter's data. This is as fast as or
+faster than before for framework collections: AddRange enumerated a collection through IEnumerable<T>
+whenever it didn't fit the current segment.
+---
+ .../src/System/Linq/Concat.SpeedOpt.cs        | 53 ++++++++++++++++++-
+ .../src/System/Linq/SelectMany.SpeedOpt.cs    |  4 +-
+ 2 files changed, 54 insertions(+), 3 deletions(-)
+
+diff --git a/src/libraries/System.Linq/src/System/Linq/Concat.SpeedOpt.cs b/src/libraries/System.Linq/src/System/Linq/Concat.SpeedOpt.cs
+index 4435bb031a0..7ec4a1de174 100644
+--- a/src/libraries/System.Linq/src/System/Linq/Concat.SpeedOpt.cs
++++ b/src/libraries/System.Linq/src/System/Linq/Concat.SpeedOpt.cs
+@@ -3,6 +3,7 @@
+ 
+ using System.Collections.Generic;
+ using System.Diagnostics;
++using System.Runtime.CompilerServices;
+ 
+ namespace System.Linq
+ {
+@@ -211,7 +212,7 @@ private TSource[] LazyToArray()
+                         break;
+                     }
+ 
+-                    builder.AddRange(source);
++                    AddRangeWithoutCopyTo(ref builder, source);
+                 }
+ 
+                 TSource[] result = builder.ToArray();
+@@ -386,5 +387,55 @@ public override List<TSource> ToList()
+                 return list;
+             }
+         }
++
++        /// <summary>
++        /// Adds <paramref name="source"/> to <paramref name="builder"/> without handing any of the builder's arrays to
++        /// another collection's <see cref="ICollection{T}.CopyTo"/>.
++        /// </summary>
++        /// <remarks>
++        /// <see cref="SegmentedArrayBuilder{T}.AddRange"/> copies an <see cref="ICollection{T}"/> it can't get a span from with
++        /// CopyTo, straight into an array rented from the shared <see cref="Buffers.ArrayPool{T}"/>. That CopyTo can be
++        /// anyone's: it could keep the array after the pool has handed it to another renter, or write fewer elements than
++        /// Count said and leave the previous renter's data in the result, as a framework collection does when another thread
++        /// shrinks it in between. So every such collection, the framework's too, copies itself into a new array that holds
++        /// nothing else, and the builder copies from that array's span. Arrays and lists are still copied from their spans,
++        /// and other sequences enumerated.
++        /// </remarks>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static void AddRangeWithoutCopyTo<T>(ref SegmentedArrayBuilder<T> builder, IEnumerable<T> source)
++        {
++            // The exact types that TryGetSpan takes, which AddRange copies from their spans without calling CopyTo
++            if (source.GetType() == typeof(T[]) || source.GetType() == typeof(List<T>))
++            {
++                builder.AddRange(source);
++            }
++            else if (source is ICollection<T> collection)
++            {
++                AddCopyOf(ref builder, collection);
++            }
++            else
++            {
++                builder.AddNonICollectionRange(source);
++            }
++        }
++
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static void AddCopyOf<T>(ref SegmentedArrayBuilder<T> builder, ICollection<T> collection) =>
++            builder.AddRange(CopyOf(collection));
++
++        /// <summary>Copies <paramref name="collection"/> into a new array that holds nothing else.</summary>
++        private static T[] CopyOf<T>(ICollection<T> collection)
++        {
++            int count = collection.Count;
++            if (count == 0)
++            {
++                return [];
++            }
++
++            // Zeroed, unlike GC.AllocateUninitializedArray: whatever CopyTo leaves unwritten is default, not old memory
++            T[] copy = new T[count];
++            collection.CopyTo(copy, 0);
++            return copy;
++        }
+     }
+ }
+diff --git a/src/libraries/System.Linq/src/System/Linq/SelectMany.SpeedOpt.cs b/src/libraries/System.Linq/src/System/Linq/SelectMany.SpeedOpt.cs
+index d9ce6f38e1a..839c493cb98 100644
+--- a/src/libraries/System.Linq/src/System/Linq/SelectMany.SpeedOpt.cs
++++ b/src/libraries/System.Linq/src/System/Linq/SelectMany.SpeedOpt.cs
+@@ -37,7 +37,7 @@ public override TResult[] ToArray()
+                 Func<TSource, IEnumerable<TResult>> selector = _selector;
+                 foreach (TSource item in _source)
+                 {
+-                    builder.AddRange(selector(item));
++                    AddRangeWithoutCopyTo(ref builder, selector(item));
+                 }
+ 
+                 TResult[] result = builder.ToArray();
+@@ -54,7 +54,7 @@ public override List<TResult> ToList()
+                 Func<TSource, IEnumerable<TResult>> selector = _selector;
+                 foreach (TSource item in _source)
+                 {
+-                    builder.AddRange(selector(item));
++                    AddRangeWithoutCopyTo(ref builder, selector(item));
+                 }
+ 
+                 List<TResult> result = builder.ToList();

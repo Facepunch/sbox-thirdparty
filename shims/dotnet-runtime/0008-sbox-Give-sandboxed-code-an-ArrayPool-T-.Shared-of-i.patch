@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 14:04:57 +0000
+Subject: sbox: Give sandboxed code an ArrayPool<T>.Shared of its own
+
+ArrayPool<T>.Shared is one pool for the process. Code that returns an
+array and keeps it can read or change it after other code rents it, and
+arrays come back with what their last user left in them. Untrusted code
+in-process must share no pooled array with trusted code.
+
+Sandboxed IL's references to ArrayPool<T>.get_Shared now resolve to
+ArrayPool<T>.get_SandboxedShared (the first sandbox redirect), which
+returns SandboxedArrayPool<T>: one pool per element type for all
+sandboxed contexts and nothing else. It hands out zeroed arrays, new or
+reused, clears returned arrays of reference-containing types, doesn't
+pool arrays whose type isn't exactly T[], keeps up to 8 arrays per size
+up to 1M elements, and drops arrays left unused through a gen2 interval
+(all of them under high memory pressure). Its storage is not generic, so
+trimming keeps no collectible context alive. Trusted callers still get
+SharedArrayPool<T>, unchanged, and never initialize the new pool.
+---
+ src/coreclr/vm/corelib.h                      |   4 +
+ src/coreclr/vm/jitinterface.cpp               |   3 +
+ src/coreclr/vm/namespace.h                    |   1 +
+ .../System.Private.CoreLib.Shared.projitems   |   1 +
+ .../src/System/Buffers/ArrayPool.cs           |  10 +
+ .../src/System/Buffers/SandboxedArrayPool.cs  | 232 ++++++++++++++++++
+ 6 files changed, 251 insertions(+)
+ create mode 100644 src/libraries/System.Private.CoreLib/src/System/Buffers/SandboxedArrayPool.cs
+
+diff --git a/src/coreclr/vm/corelib.h b/src/coreclr/vm/corelib.h
+index a0b2b961a4e..0429c86ccdd 100644
+--- a/src/coreclr/vm/corelib.h
++++ b/src/coreclr/vm/corelib.h
+@@ -110,6 +110,10 @@ DEFINE_CLASS(ARGUMENT_HANDLE,       System,                 RuntimeArgumentHandl
+ DEFINE_CLASS(ARRAY,                 System,                 Array)
+ DEFINE_METHOD(ARRAY,                CTOR,                   Ctor,                       NoSig)
+ 
++DEFINE_CLASS(ARRAY_POOL,            Buffers,                ArrayPool`1)
++DEFINE_METHOD(ARRAY_POOL,           GET_SHARED,             get_Shared,                 NoSig)
++DEFINE_METHOD(ARRAY_POOL,           GET_SANDBOXED_SHARED,   get_SandboxedShared,        NoSig)
++
+ DEFINE_CLASS(ARRAY_WITH_OFFSET,     Interop,                ArrayWithOffset)
+ DEFINE_FIELD(ARRAY_WITH_OFFSET,     M_ARRAY,                m_array)
+ DEFINE_FIELD(ARRAY_WITH_OFFSET,     M_OFFSET,               m_offset)
+diff --git a/src/coreclr/vm/jitinterface.cpp b/src/coreclr/vm/jitinterface.cpp
+index 2c000a087c2..65274a605db 100644
+--- a/src/coreclr/vm/jitinterface.cpp
++++ b/src/coreclr/vm/jitinterface.cpp
+@@ -862,6 +862,9 @@ struct SandboxRedirect
+ 
+ static const SandboxRedirect s_sandboxRedirects[] =
+ {
++    // ArrayPool<T>.Shared is one pool for the process: sandboxed code gets one of its own
++    { METHOD__ARRAY_POOL__GET_SHARED, METHOD__ARRAY_POOL__GET_SANDBOXED_SHARED },
++
+     { METHOD__NIL, METHOD__NIL }
+ };
+ 
+diff --git a/src/coreclr/vm/namespace.h b/src/coreclr/vm/namespace.h
+index acc36a9ba11..ba3f9509ce2 100644
+--- a/src/coreclr/vm/namespace.h
++++ b/src/coreclr/vm/namespace.h
+@@ -14,6 +14,7 @@
+ #define g_SystemNS          "System"
+ 
+ #define g_RuntimeNS         g_SystemNS ".Runtime"
++#define g_BuffersNS         g_SystemNS ".Buffers"
+ #define g_IONS              g_SystemNS ".IO"
+ #define g_ThreadingNS       g_SystemNS ".Threading"
+ #define g_TasksNS           g_ThreadingNS ".Tasks"
+diff --git a/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems b/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
+index 20e1c8c05c4..1c75209ada5 100644
+--- a/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
++++ b/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
+@@ -180,6 +180,7 @@
+     <Compile Include="$(MSBuildThisFileDirectory)System\Buffers\Text\Utf8Parser\Utf8Parser.TimeSpan.cs" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\Buffers\Text\Utf8Parser\Utf8Parser.TimeSpan.LittleG.cs" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\Buffers\Text\Utf8Parser\Utf8Parser.TimeSpanSplitter.cs" />
++    <Compile Include="$(MSBuildThisFileDirectory)System\Buffers\SandboxedArrayPool.cs" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\Buffers\SharedArrayPool.cs" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\Buffers\Utilities.cs" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\ByReference.cs" />
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Buffers/ArrayPool.cs b/src/libraries/System.Private.CoreLib/src/System/Buffers/ArrayPool.cs
+index 0834cf92f88..3033e2c3e1c 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Buffers/ArrayPool.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Buffers/ArrayPool.cs
+@@ -36,6 +36,16 @@ public abstract class ArrayPool<T>
+         /// </remarks>
+         public static ArrayPool<T> Shared => s_shared;
+ 
++        /// <summary>
++        /// The pool that code from a sandboxed <see cref="System.Runtime.Loader.AssemblyLoadContext"/> gets for <see cref="Shared"/>.
++        /// </summary>
++        /// <remarks>
++        /// The runtime compiles a sandboxed method's references to get_Shared as references to this getter (the sandbox
++        /// redirects in the VM's jitinterface.cpp), so no array is ever pooled between sandboxed and trusted code.
++        /// It has the same signature as get_Shared and is kept in its own class, so trusted code never initializes it.
++        /// </remarks>
++        internal static ArrayPool<T> SandboxedShared => SandboxedArrayPool<T>.s_instance;
++
+         /// <summary>
+         /// Creates a new <see cref="ArrayPool{T}"/> instance using default configuration options.
+         /// </summary>
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Buffers/SandboxedArrayPool.cs b/src/libraries/System.Private.CoreLib/src/System/Buffers/SandboxedArrayPool.cs
+new file mode 100644
+index 00000000000..35ef0c6ad51
+--- /dev/null
++++ b/src/libraries/System.Private.CoreLib/src/System/Buffers/SandboxedArrayPool.cs
+@@ -0,0 +1,232 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.Collections.Generic;
++using System.Runtime.CompilerServices;
++using System.Threading;
++
++namespace System.Buffers
++{
++    /// <summary>
++    /// The <see cref="ArrayPool{T}"/> that <see cref="ArrayPool{T}.Shared"/> gives code from sandboxed AssemblyLoadContexts.
++    /// </summary>
++    /// <remarks>
++    /// <para>
++    /// One pool per element type serves every sandboxed context and nothing else: the runtime sends sandboxed callers of
++    /// get_Shared to <see cref="ArrayPool{T}.SandboxedShared"/>, and trusted callers still get <see cref="SharedArrayPool{T}"/>.
++    /// So no array is ever pooled between sandboxed and trusted code.
++    /// </para>
++    /// <para>
++    /// A sandboxed caller can keep an array after returning it and go on writing to it, so the pool trusts nothing an array holds:
++    /// Rent always hands out a zeroed array (a new one, or a pooled one it clears), so a renter never gets what someone else left
++    /// in it. Return clears arrays of types that hold references, so pooled arrays don't keep objects, or the contexts that define
++    /// them, alive. An array whose type isn't exactly T[] (a string[] returned as an object[]) isn't pooled.
++    /// </para>
++    /// <para>
++    /// It pools up to 8 arrays of each size up to 1M elements, and lets go of the arrays that went unused through a whole
++    /// gen2 GC interval, and of all of them under high memory pressure.
++    /// </para>
++    /// </remarks>
++    internal sealed class SandboxedArrayPool<T> : ArrayPool<T>
++    {
++        internal static readonly SandboxedArrayPool<T> s_instance = new SandboxedArrayPool<T>();
++
++        /// <summary>The bucket count of <see cref="SharedArrayPool{T}"/>: Return rejects the same arrays it does.</summary>
++        private const int SharedNumBuckets = 27; // Utilities.SelectBucketIndex(1024 * 1024 * 1024 + 1)
++
++        private readonly SandboxedArrayPoolBuckets _buckets = new SandboxedArrayPoolBuckets();
++
++        public override T[] Rent(int minimumLength)
++        {
++            int bucketIndex = Utilities.SelectBucketIndex(minimumLength);
++            if ((uint)bucketIndex < (uint)SharedNumBuckets)
++            {
++                if (bucketIndex < SandboxedArrayPoolBuckets.NumBuckets && _buckets.TryPop(bucketIndex) is Array pooled)
++                {
++                    // Only exact T[] arrays are pushed into this pool's buckets
++                    T[] buffer = Unsafe.As<T[]>(pooled);
++                    Array.Clear(buffer);
++                    return buffer;
++                }
++
++                // A bucket's length, so the array can be returned
++                minimumLength = Utilities.GetMaxSizeForBucket(bucketIndex);
++            }
++            else if (minimumLength == 0)
++            {
++                return [];
++            }
++            else
++            {
++                ArgumentOutOfRangeException.ThrowIfNegative(minimumLength);
++            }
++
++            return new T[minimumLength];
++        }
++
++        public override void Return(T[] array, bool clearArray = false)
++        {
++            if (array is null)
++            {
++                ThrowHelper.ThrowArgumentNullException(ExceptionArgument.array);
++            }
++
++            int bucketIndex = Utilities.SelectBucketIndex(array.Length);
++            if ((uint)bucketIndex >= (uint)SharedNumBuckets)
++            {
++                return;
++            }
++
++            if (array.Length != Utilities.GetMaxSizeForBucket(bucketIndex))
++            {
++                throw new ArgumentException(SR.ArgumentException_BufferNotFromPool, nameof(array));
++            }
++
++            if (bucketIndex >= SandboxedArrayPoolBuckets.NumBuckets || array.GetType() != typeof(T[]))
++            {
++                return;
++            }
++
++            if (clearArray || RuntimeHelpers.IsReferenceOrContainsReferences<T>())
++            {
++                Array.Clear(array);
++            }
++
++            _buckets.TryPush(bucketIndex, array);
++        }
++    }
++
++    /// <summary>The arrays one <see cref="SandboxedArrayPool{T}"/> holds, and the gen2 trimming of every pool's arrays.</summary>
++    /// <remarks>
++    /// Not generic, so the trimming callback references no type of a sandboxed context: a pool of a collectible context's type
++    /// is only weakly referenced here and goes away with the context.
++    /// </remarks>
++    internal sealed class SandboxedArrayPoolBuckets
++    {
++        /// <summary>Arrays of up to 1M elements are pooled.</summary>
++        internal const int NumBuckets = 17; // Utilities.SelectBucketIndex(1024 * 1024) + 1
++
++        private const int MaxArraysPerBucket = 8;
++
++        private static readonly List<WeakReference<SandboxedArrayPoolBuckets>> s_all = new List<WeakReference<SandboxedArrayPoolBuckets>>();
++        private static bool s_trimCallbackCreated;
++
++        private readonly Bucket?[] _buckets = new Bucket?[NumBuckets];
++        private bool _tracked;
++
++        public Array? TryPop(int bucketIndex) => Volatile.Read(ref _buckets[bucketIndex])?.TryPop();
++
++        public void TryPush(int bucketIndex, Array array)
++        {
++            Bucket bucket = Volatile.Read(ref _buckets[bucketIndex]) ?? CreateBucket(bucketIndex);
++            bucket.TryPush(array);
++        }
++
++        private Bucket CreateBucket(int bucketIndex)
++        {
++            Bucket bucket = Interlocked.CompareExchange(ref _buckets[bucketIndex], new Bucket(), null) ?? _buckets[bucketIndex]!;
++
++            if (!Interlocked.Exchange(ref _tracked, true))
++            {
++                lock (s_all)
++                {
++                    s_all.Add(new WeakReference<SandboxedArrayPoolBuckets>(this));
++                    if (!s_trimCallbackCreated)
++                    {
++                        s_trimCallbackCreated = true;
++                        Gen2GcCallback.Register(TrimAll);
++                    }
++                }
++            }
++
++            return bucket;
++        }
++
++        private static bool TrimAll()
++        {
++            bool all = Utilities.GetMemoryPressure() == Utilities.MemoryPressure.High;
++
++            lock (s_all)
++            {
++                for (int i = s_all.Count - 1; i >= 0; i--)
++                {
++                    if (s_all[i].TryGetTarget(out SandboxedArrayPoolBuckets? pool))
++                    {
++                        foreach (Bucket? bucket in pool._buckets)
++                        {
++                            bucket?.Trim(all);
++                        }
++                    }
++                    else
++                    {
++                        s_all[i] = s_all[^1];
++                        s_all.RemoveAt(s_all.Count - 1);
++                    }
++                }
++            }
++
++            return true;
++        }
++
++        /// <summary>A bounded stack of arrays of one length, protected by a lock.</summary>
++        private sealed class Bucket
++        {
++            private readonly Array?[] _arrays = new Array?[MaxArraysPerBucket];
++            private int _count;
++
++            /// <summary>The fewest arrays held since the last trim: the arrays below it went unused since then.</summary>
++            private int _lowWater;
++
++            public Array? TryPop()
++            {
++                Array? array = null;
++                lock (this)
++                {
++                    int count = _count - 1;
++                    if (count >= 0)
++                    {
++                        array = _arrays[count];
++                        _arrays[count] = null;
++                        _count = count;
++                        if (count < _lowWater)
++                        {
++                            _lowWater = count;
++                        }
++                    }
++                }
++
++                return array;
++            }
++
++            public void TryPush(Array array)
++            {
++                lock (this)
++                {
++                    int count = _count;
++                    if (count < _arrays.Length)
++                    {
++                        _arrays[count] = array;
++                        _count = count + 1;
++                    }
++                }
++            }
++
++            public void Trim(bool all)
++            {
++                lock (this)
++                {
++                    int drop = all ? _count : _lowWater;
++                    if (drop > 0)
++                    {
++                        int keep = _count - drop;
++                        Array.Copy(_arrays, drop, _arrays, 0, keep);
++                        Array.Clear(_arrays, keep, drop);
++                        _count = keep;
++                    }
++
++                    _lowWater = _count;
++                }
++            }
++        }
++    }
++}

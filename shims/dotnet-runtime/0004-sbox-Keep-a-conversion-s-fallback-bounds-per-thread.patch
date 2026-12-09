@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 14:04:31 +0000
+Subject: sbox: Keep a conversion's fallback bounds per thread
+
+Calls racing on one Decoder or Encoder share its fallback buffer, and the
+buffer kept the end of the current call's output (decoders) or input
+(encoders) in instance fields. A racing call re-initialising the buffer
+moved that end, so DecoderFallbackBuffer.InternalFallback could write the
+fallback chars past the caller's destination, and
+EncoderFallbackBuffer.InternalFallback could read a low surrogate past the
+caller's input. UnicodeEncoding, UTF32Encoding and UTF7Encoding all reach
+these through their pointer paths.
+
+The bounds now live in a thread-static slot tagged with the buffer that
+set them, so each call reads back the bounds it set itself. A thread that
+finds the slot set for another buffer reads no bounds, which is no room
+left for a decoder and the end of input for an encoder. The encoder also
+keeps a caller's input pointer from pointing before the input: racing
+calls can hand a call another call's leftover high surrogate and fallback
+data, and the caller then steps back over a char it never read.
+
+byteStart and charStart stay instance fields; they only give the index
+passed to Fallback.
+---
+ .../src/System/Text/DecoderFallback.cs        | 28 +++++++++++--
+ .../src/System/Text/EncoderFallback.cs        | 41 +++++++++++++++++--
+ 2 files changed, 62 insertions(+), 7 deletions(-)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Text/DecoderFallback.cs b/src/libraries/System.Private.CoreLib/src/System/Text/DecoderFallback.cs
+index 9fc078443f6..671ec3eb730 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Text/DecoderFallback.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Text/DecoderFallback.cs
+@@ -57,9 +57,23 @@ public virtual void Reset()
+         }
+ 
+         // Internal items to help us figure out what we're doing as far as error messages, etc.
+-        // These help us with our performance and messages internally
++        // These help us with our performance and messages internally.
++        // byteStart only gives the index passed to Fallback. Calls racing on one decoder share this buffer,
++        // so it may be another call's; it never addresses memory.
+         internal unsafe byte* byteStart;
+-        internal unsafe char* charEnd;
++
++        // The end of the output of the conversion that last initialized this buffer on this thread. It bounds
++        // InternalFallback's writes, so it's kept per thread: a call on another thread initializing the same
++        // buffer can't move it. Null when another buffer was initialized on this thread since, which reads as
++        // no room left.
++        [ThreadStatic]
++        private static ConversionBounds t_bounds;
++
++        private unsafe struct ConversionBounds
++        {
++            public DecoderFallbackBuffer? Owner;
++            public char* CharEnd;
++        }
+ 
+         internal Encoding? _encoding;
+         internal DecoderNLS? _decoder;
+@@ -77,7 +91,10 @@ internal unsafe void InternalReset()
+         internal unsafe void InternalInitialize(byte* byteStart, char* charEnd)
+         {
+             this.byteStart = byteStart;
+-            this.charEnd = charEnd;
++
++            ref ConversionBounds bounds = ref t_bounds;
++            bounds.Owner = this;
++            bounds.CharEnd = charEnd;
+         }
+ 
+         internal static DecoderFallbackBuffer CreateAndInitialize(Encoding encoding, DecoderNLS? decoder, int originalByteCount)
+@@ -108,6 +125,11 @@ internal unsafe bool InternalFallback(byte[] bytes, byte* pBytes, ref char* char
+         {
+             Debug.Assert(byteStart != null, "[DecoderFallback.InternalFallback]Used InternalFallback without calling InternalInitialize");
+ 
++            // Read before Fallback, which could convert on this thread with another buffer
++            ref ConversionBounds bounds = ref t_bounds;
++            char* charEnd = bounds.Owner == this ? bounds.CharEnd : null;
++            Debug.Assert(charEnd != null, "[DecoderFallback.InternalFallback]Used InternalFallback without calling InternalInitialize on this thread");
++
+             // See if there's a fallback character and we have an output buffer then copy our string.
+             if (this.Fallback(bytes, (int)(pBytes - byteStart - bytes.Length)))
+             {
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Text/EncoderFallback.cs b/src/libraries/System.Private.CoreLib/src/System/Text/EncoderFallback.cs
+index fdd585b0233..ccf8e2dd881 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Text/EncoderFallback.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Text/EncoderFallback.cs
+@@ -60,9 +60,25 @@ public virtual void Reset()
+         }
+ 
+         // Internal items to help us figure out what we're doing as far as error messages, etc.
+-        // These help us with our performance and messages internally
++        // These help us with our performance and messages internally.
++        // charStart only gives the index passed to Fallback. Calls racing on one encoder share this buffer,
++        // so it may be another call's; it never addresses memory.
+         internal unsafe char* charStart;
+-        internal unsafe char* charEnd;
++
++        // The input of the conversion that last initialized this buffer on this thread. It bounds InternalFallback's
++        // look ahead for a low surrogate, so it's kept per thread: a call on another thread initializing the same
++        // buffer can't move it. Null when another buffer was initialized on this thread since, which reads as the
++        // end of the input.
++        [ThreadStatic]
++        private static ConversionBounds t_bounds;
++
++        private unsafe struct ConversionBounds
++        {
++            public EncoderFallbackBuffer? Owner;
++            public char* CharStart;
++            public char* CharEnd;
++        }
++
+         internal EncoderNLS? encoder; // TODO: MAKE ME PRIVATE
+         internal bool setEncoder;
+         internal bool bUsedEncoder;
+@@ -86,8 +102,12 @@ internal unsafe void InternalReset()
+         // This can't be part of the constructor because EncoderFallbacks would have to know how to implement these.
+         internal unsafe void InternalInitialize(char* charStart, char* charEnd, EncoderNLS? encoder, bool setEncoder)
+         {
++            ref ConversionBounds bounds = ref t_bounds;
++            bounds.Owner = this;
++            bounds.CharStart = charStart;
++            bounds.CharEnd = charEnd;
++
+             this.charStart = charStart;
+-            this.charEnd = charEnd;
+             this.encoder = encoder;
+             this.setEncoder = setEncoder;
+             this.bUsedEncoder = false;
+@@ -302,11 +322,24 @@ internal unsafe bool InternalFallback(char ch, ref char* chars)
+             // Get our index, remember chars was preincremented to point at next char, so have to -1
+             int index = (int)(chars - charStart) - 1;
+ 
++            ref ConversionBounds bounds = ref t_bounds;
++            char* charEnd = null;
++            if (bounds.Owner == this)
++            {
++                charEnd = bounds.CharEnd;
++
++                // Callers step back over a char they read before falling back a leftover high surrogate. Racing
++                // calls can hand this one another's leftover and fallback data, so the char it steps back over
++                // may not have come from the input; don't let it point before the input it reads next.
++                if (chars < bounds.CharStart)
++                    chars = bounds.CharStart;
++            }
++
+             // See if it was a high surrogate
+             if (char.IsHighSurrogate(ch))
+             {
+                 // See if there's a low surrogate to go with it
+-                if (chars >= this.charEnd)
++                if (chars >= charEnd)
+                 {
+                     // Nothing left in input buffer
+                     // No input, return 0 if mustflush is false

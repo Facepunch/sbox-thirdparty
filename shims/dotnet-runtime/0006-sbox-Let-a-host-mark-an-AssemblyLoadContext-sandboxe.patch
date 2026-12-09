@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 13:48:22 +0000
+Subject: sbox: Let a host mark an AssemblyLoadContext sandboxed
+
+A host that runs untrusted code in-process loads it into contexts of its
+own. This lets it tell the runtime which ones, so later changes can treat
+code from them as untrusted.
+
+AssemblyLoadContext gets two private methods, MarkSandboxed and
+IsSandboxed, which a host calls through UnsafeAccessor; they aren't public
+API and reference assemblies don't change. The mark lives on the native
+AssemblyBinder and is permanent. It has to come before anything is bound to
+the context: binding an image (CustomAssemblyBinder::BindUsingPEImage) or
+creating a dynamic assembly with the binder closes it, so no code from a
+sandboxed context was ever compiled as trusted. The default context can't
+be marked. AssemblyBinder::IsSandboxedModule answers for a module.
+---
+ .../src/ILLink/ILLink.Descriptors.Shared.xml  |  5 +++
+ .../Loader/AssemblyLoadContext.CoreCLR.cs     | 29 +++++++++++++++++
+ src/coreclr/binder/customassemblybinder.cpp   |  3 ++
+ src/coreclr/vm/assembly.cpp                   |  5 +++
+ src/coreclr/vm/assemblybinder.cpp             | 28 ++++++++++++++++
+ src/coreclr/vm/assemblybinder.h               | 27 ++++++++++++++++
+ src/coreclr/vm/assemblynative.cpp             | 32 +++++++++++++++++++
+ src/coreclr/vm/assemblynative.hpp             |  4 +++
+ src/coreclr/vm/qcallentrypoints.cpp           |  2 ++
+ 9 files changed, 135 insertions(+)
+
+diff --git a/src/coreclr/System.Private.CoreLib/src/ILLink/ILLink.Descriptors.Shared.xml b/src/coreclr/System.Private.CoreLib/src/ILLink/ILLink.Descriptors.Shared.xml
+index 0c7a6d7e625..8258917dd6f 100644
+--- a/src/coreclr/System.Private.CoreLib/src/ILLink/ILLink.Descriptors.Shared.xml
++++ b/src/coreclr/System.Private.CoreLib/src/ILLink/ILLink.Descriptors.Shared.xml
+@@ -6,6 +6,11 @@
+       <method name="_UnregisterFrozenSegment" />
+       <method name="_RefreshMemoryLimit" />
+     </type>
++    <type fullname="System.Runtime.Loader.AssemblyLoadContext">
++      <!-- Sandboxing: private, called by a host through UnsafeAccessor. -->
++      <method name="MarkSandboxed" />
++      <method name="IsSandboxed" />
++    </type>
+     <!-- Accessed via native code. -->
+     <type fullname="System.Runtime.InteropServices.CustomMarshalers.*" />
+ 
+diff --git a/src/coreclr/System.Private.CoreLib/src/System/Runtime/Loader/AssemblyLoadContext.CoreCLR.cs b/src/coreclr/System.Private.CoreLib/src/System/Runtime/Loader/AssemblyLoadContext.CoreCLR.cs
+index 9bae4217c8c..d7e899d5eb9 100644
+--- a/src/coreclr/System.Private.CoreLib/src/System/Runtime/Loader/AssemblyLoadContext.CoreCLR.cs
++++ b/src/coreclr/System.Private.CoreLib/src/System/Runtime/Loader/AssemblyLoadContext.CoreCLR.cs
+@@ -17,6 +17,35 @@ public partial class AssemblyLoadContext
+         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "AssemblyNative_PrepareForAssemblyLoadContextRelease")]
+         private static partial void PrepareForAssemblyLoadContextRelease(IntPtr ptrNativeAssemblyBinder, IntPtr ptrAssemblyLoadContextStrong);
+ 
++        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "AssemblyNative_MarkSandboxed")]
++        [return: MarshalAs(UnmanagedType.Bool)]
++        private static partial bool MarkLoadContextSandboxed(IntPtr ptrNativeAssemblyBinder);
++
++        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "AssemblyNative_IsSandboxed")]
++        [return: MarshalAs(UnmanagedType.Bool)]
++        private static partial bool IsLoadContextSandboxed(IntPtr ptrNativeAssemblyBinder);
++
++        // Sandboxing. A host that runs untrusted code marks the contexts it loads that code into, and the runtime then treats
++        // code from them as untrusted wherever it is compiled (see CEEInfo::IsSandboxedScope in the VM). Neither member is
++        // public API, so reference assemblies don't show them: a host calls them through UnsafeAccessor, which the code it
++        // sandboxes must not be allowed to use.
++
++        /// <summary>
++        /// Marks this context sandboxed, for good. It has to be done before the first assembly loads into the context,
++        /// so no code from it was compiled as trusted.
++        /// </summary>
++        /// <exception cref="InvalidOperationException">An assembly was already loaded into this context, or it's the default context.</exception>
++        private void MarkSandboxed()
++        {
++            if (!MarkLoadContextSandboxed(_nativeAssemblyLoadContext))
++            {
++                throw new InvalidOperationException($"AssemblyLoadContext '{Name}' can't be marked sandboxed: an assembly was loaded into it already, or it's the default context.");
++            }
++        }
++
++        /// <summary>Whether this context was marked sandboxed.</summary>
++        private bool IsSandboxed() => IsLoadContextSandboxed(_nativeAssemblyLoadContext);
++
+         [RequiresUnreferencedCode("Types and members the loaded assembly depends on might be removed")]
+         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "AssemblyNative_LoadFromStream")]
+         private static partial void LoadFromStream(IntPtr ptrNativeAssemblyBinder, IntPtr ptrAssemblyArray, int iAssemblyArrayLen, IntPtr ptrSymbols, int iSymbolArrayLen, ObjectHandleOnStack retAssembly);
+diff --git a/src/coreclr/binder/customassemblybinder.cpp b/src/coreclr/binder/customassemblybinder.cpp
+index f828bed5669..50c2c902dbd 100644
+--- a/src/coreclr/binder/customassemblybinder.cpp
++++ b/src/coreclr/binder/customassemblybinder.cpp
+@@ -112,6 +112,9 @@ HRESULT CustomAssemblyBinder::BindUsingPEImage( /* in */ PEImage *pPEImage,
+ {
+     HRESULT hr = S_OK;
+ 
++    // This is how code comes to belong to a custom binder: once it may have, the binder can't be marked sandboxed
++    CloseSandboxState();
++
+     EX_TRY
+     {
+         ReleaseHolder<BINDER_SPACE::Assembly> pCoreCLRFoundAssembly;
+diff --git a/src/coreclr/vm/assembly.cpp b/src/coreclr/vm/assembly.cpp
+index bc6ef3b21f7..cd8f5bcdc4e 100644
+--- a/src/coreclr/vm/assembly.cpp
++++ b/src/coreclr/vm/assembly.cpp
+@@ -434,6 +434,11 @@ Assembly *Assembly::CreateDynamic(AssemblyBinder* pBinder, NativeAssemblyNamePar
+         IfFailThrow(pAssemblyEmit->DefineAssembly(pAssemblyNameParts->_pPublicKeyOrToken, pAssemblyNameParts->_cbPublicKeyOrToken, hashAlgorithm,
+                                                    pAssemblyNameParts->_pName, &assemData, pAssemblyNameParts->_flags,
+                                                    &ma));
++
++        // Its code belongs to pBinder from now on, so pBinder can't be marked sandboxed after this
++        if (pBinder != nullptr)
++            pBinder->CloseSandboxState();
++
+         pPEAssembly = PEAssembly::Create(pAssemblyEmit, pBinder);
+     }
+ 
+diff --git a/src/coreclr/vm/assemblybinder.cpp b/src/coreclr/vm/assemblybinder.cpp
+index 26ebe890fe3..3b9806eae6f 100644
+--- a/src/coreclr/vm/assemblybinder.cpp
++++ b/src/coreclr/vm/assemblybinder.cpp
+@@ -27,6 +27,34 @@ Exit:
+     return hr;
+ }
+ 
++bool AssemblyBinder::MarkSandboxed()
++{
++    LIMITED_METHOD_CONTRACT;
++
++    if (IsDefault())
++        return false;
++
++    // Open -> Sandboxed. Marking twice is fine; marking after an image was bound fails.
++    return InterlockedCompareExchange(&m_sandboxState, SandboxState_Sandboxed, SandboxState_Open) != SandboxState_Closed;
++}
++
++void AssemblyBinder::CloseSandboxState()
++{
++    LIMITED_METHOD_CONTRACT;
++
++    // Open -> Closed. A sandboxed binder stays sandboxed.
++    InterlockedCompareExchange(&m_sandboxState, SandboxState_Closed, SandboxState_Open);
++}
++
++/* static */
++bool AssemblyBinder::IsSandboxedModule(Module* pModule)
++{
++    LIMITED_METHOD_CONTRACT;
++
++    PTR_AssemblyBinder pBinder = pModule->GetPEAssembly()->GetAssemblyBinder();
++    return pBinder != NULL && pBinder->IsSandboxed();
++}
++
+ 
+ NativeImage* AssemblyBinder::LoadNativeImage(Module* componentModule, LPCUTF8 nativeImageName, bool isPlatformNative)
+ {
+diff --git a/src/coreclr/vm/assemblybinder.h b/src/coreclr/vm/assemblybinder.h
+index e79f715ec0c..fb1ddef97df 100644
+--- a/src/coreclr/vm/assemblybinder.h
++++ b/src/coreclr/vm/assemblybinder.h
+@@ -47,6 +47,24 @@ public:
+         m_ptrAssemblyLoadContext = ptrManagedDefaultBinderInstance;
+     }
+ 
++    // Sandboxing. A host marks the load contexts it loads untrusted code into, before anything loads into them, and the
++    // runtime treats code from their assemblies as untrusted (see CEEInfo::IsSandboxedScope). The mark is permanent.
++    bool IsSandboxed()
++    {
++        LIMITED_METHOD_DAC_CONTRACT;
++        return VolatileLoad(&m_sandboxState) == SandboxState_Sandboxed;
++    }
++
++    // Marks the binder sandboxed. Fails for the default binder and for a binder an image was bound to already, so no
++    // code from a sandboxed binder was ever compiled as trusted. Returns whether the binder is sandboxed afterwards.
++    bool MarkSandboxed();
++
++    // Called before an image is bound to the binder: from then on it can't be marked
++    void CloseSandboxState();
++
++    // Whether the module's assembly belongs to a sandboxed binder
++    static bool IsSandboxedModule(Module* pModule);
++
+     NativeImage* LoadNativeImage(Module* componentModule, LPCUTF8 nativeImageName, bool isPlatformNative);
+     void AddLoadedAssembly(Assembly* loadedAssembly);
+ 
+@@ -128,6 +146,15 @@ private:
+     INT_PTR m_ptrAssemblyLoadContext;
+ 
+     SArray<Assembly*> m_loadedAssemblies;
++
++    enum
++    {
++        SandboxState_Open = 0,      // Nothing bound yet, can be marked
++        SandboxState_Sandboxed = 1,
++        SandboxState_Closed = 2,    // An image was bound unmarked: it stays trusted
++    };
++    LONG m_sandboxState = SandboxState_Open;
++
+     friend struct cdac_data<AssemblyBinder>;
+ };
+ 
+diff --git a/src/coreclr/vm/assemblynative.cpp b/src/coreclr/vm/assemblynative.cpp
+index 683c26aaed3..f903cbe7d15 100644
+--- a/src/coreclr/vm/assemblynative.cpp
++++ b/src/coreclr/vm/assemblynative.cpp
+@@ -1270,6 +1270,38 @@ extern "C" void QCALLTYPE AssemblyNative_PrepareForAssemblyLoadContextRelease(IN
+     END_QCALL;
+ }
+ 
++/*static*/
++extern "C" BOOL QCALLTYPE AssemblyNative_MarkSandboxed(INT_PTR ptrNativeAssemblyBinder)
++{
++    QCALL_CONTRACT;
++
++    BOOL fSandboxed = FALSE;
++
++    BEGIN_QCALL;
++
++    fSandboxed = reinterpret_cast<AssemblyBinder *>(ptrNativeAssemblyBinder)->MarkSandboxed();
++
++    END_QCALL;
++
++    return fSandboxed;
++}
++
++/*static*/
++extern "C" BOOL QCALLTYPE AssemblyNative_IsSandboxed(INT_PTR ptrNativeAssemblyBinder)
++{
++    QCALL_CONTRACT;
++
++    BOOL fSandboxed = FALSE;
++
++    BEGIN_QCALL;
++
++    fSandboxed = reinterpret_cast<AssemblyBinder *>(ptrNativeAssemblyBinder)->IsSandboxed();
++
++    END_QCALL;
++
++    return fSandboxed;
++}
++
+ /*static*/
+ extern "C" INT_PTR QCALLTYPE AssemblyNative_GetLoadContextForAssembly(QCall::AssemblyHandle pAssembly)
+ {
+diff --git a/src/coreclr/vm/assemblynative.hpp b/src/coreclr/vm/assemblynative.hpp
+index 9a4a9ad9a0d..8485127922f 100644
+--- a/src/coreclr/vm/assemblynative.hpp
++++ b/src/coreclr/vm/assemblynative.hpp
+@@ -113,6 +113,10 @@ extern "C" INT_PTR QCALLTYPE AssemblyNative_InitializeAssemblyLoadContext(INT_PT
+ 
+ extern "C" void QCALLTYPE AssemblyNative_PrepareForAssemblyLoadContextRelease(INT_PTR ptrNativeAssemblyBinder, INT_PTR ptrManagedStrongAssemblyLoadContext);
+ 
++extern "C" BOOL QCALLTYPE AssemblyNative_MarkSandboxed(INT_PTR ptrNativeAssemblyBinder);
++
++extern "C" BOOL QCALLTYPE AssemblyNative_IsSandboxed(INT_PTR ptrNativeAssemblyBinder);
++
+ extern "C" void QCALLTYPE AssemblyNative_InternalLoad(NativeAssemblyNameParts* pAssemblyName, QCall::ObjectHandleOnStack requestingAssembly, QCall::StackCrawlMarkHandle stackMark,BOOL fThrowOnFileNotFound, QCall::ObjectHandleOnStack assemblyLoadContext, QCall::ObjectHandleOnStack retAssembly);
+ 
+ extern "C" void QCALLTYPE AssemblyNative_LoadFromPath(INT_PTR ptrNativeAssemblyBinder, LPCWSTR pwzILPath, QCall::ObjectHandleOnStack retLoadedAssembly);
+diff --git a/src/coreclr/vm/qcallentrypoints.cpp b/src/coreclr/vm/qcallentrypoints.cpp
+index e8e2212f6e6..20afa631c5c 100644
+--- a/src/coreclr/vm/qcallentrypoints.cpp
++++ b/src/coreclr/vm/qcallentrypoints.cpp
+@@ -270,6 +270,8 @@ static const Entry s_QCall[] =
+     DllImportEntry(AssemblyNative_IsApplyUpdateSupported)
+     DllImportEntry(AssemblyNative_InitializeAssemblyLoadContext)
+     DllImportEntry(AssemblyNative_PrepareForAssemblyLoadContextRelease)
++    DllImportEntry(AssemblyNative_MarkSandboxed)
++    DllImportEntry(AssemblyNative_IsSandboxed)
+     DllImportEntry(AssemblyNative_LoadFromPath)
+     DllImportEntry(AssemblyNative_LoadFromStream)
+ #ifdef TARGET_WINDOWS

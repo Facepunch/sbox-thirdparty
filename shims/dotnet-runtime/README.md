@@ -10,6 +10,10 @@ The patches are `*.patch` files from `git format-patch`, applied in file name or
 | Patches | What they do |
 |---------|--------------|
 | 0001–0003 | `StringBuilder` stays memory-safe when calls on one instance race, so sbox gives packages the real type |
+| 0004 | Calls racing on one `Decoder` or `Encoder` keep their fallback bounds per thread, so they stay in their buffers; packages get the real codecs, `StreamReader` and `BinaryReader` |
+| 0005 | `Enumerable.Concat` and `SelectMany` never hand an array rented from `ArrayPool<T>.Shared` to a collection's `CopyTo` |
+| 0006–0007 | A host marks an `AssemblyLoadContext` sandboxed before anything loads into it, and the VM knows at JIT time whether the IL it compiles is sandboxed. sbox marks its package contexts |
+| 0008 | Sandboxed code gets a separate, zeroing pool from `ArrayPool<T>.Shared` |
 
 ## Building
 
