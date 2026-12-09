@@ -1,0 +1,851 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 16:21:45 +0000
+Subject: sbox: Add SandboxedStream, a Stream base for sandboxed code
+
+Framework code hands the Stream members it calls memory and streams that
+aren't the stream's: arrays rented from ArrayPool<byte>.Shared, internal and
+unfilled buffers, stack memory, its own streams (CopyTo). An override in
+sandboxed code could keep such an array and read or write it after trusted
+code rented it again, see a read buffer's previous contents, or get hold of a
+framework-internal stream.
+
+SandboxedStreamBridge seals every Stream slot that takes or hands out memory
+or a stream (Read and Write in both forms, ReadAsync, WriteAsync, CopyTo,
+CopyToAsync, Begin/EndRead, Begin/EndWrite). Each gives the sandboxed class an
+array from the sandbox's pool (SandboxedArrayPool<byte>, what
+ArrayPool<byte>.Shared is for sandboxed code: zeroed on rent, bounded, trimmed
+on gen2, never shared with trusted code) and copies in or out; the copy loops
+and Begin/End run on those slots. SandboxedStream, derived from it, declares
+the same members again as new slots, which the sandboxed class's overrides
+bind to, with Stream's default behaviour on them. Stream's own
+implementations of these members send a call on a SandboxedStream to those
+defaults, so base calls from the sandboxed class neither loop through the
+bridge nor reach Stream's array handling.
+
+Nothing uses the classes yet: the type loader makes SandboxedStream the
+parent of sandboxed classes declared as deriving from Stream in a following
+change. The binder entries are for that.
+---
+ src/coreclr/vm/corelib.h                      |   5 +
+ .../System.Private.CoreLib.Shared.projitems   |   1 +
+ .../src/System/IO/Stream.Sandboxed.cs         | 623 ++++++++++++++++++
+ .../src/System/IO/Stream.cs                   |  69 +-
+ 4 files changed, 696 insertions(+), 2 deletions(-)
+ create mode 100644 src/libraries/System.Private.CoreLib/src/System/IO/Stream.Sandboxed.cs
+
+diff --git a/src/coreclr/vm/corelib.h b/src/coreclr/vm/corelib.h
+index 0429c86ccdd..1ce0ee49c5b 100644
+--- a/src/coreclr/vm/corelib.h
++++ b/src/coreclr/vm/corelib.h
+@@ -936,6 +936,11 @@ DEFINE_METHOD(STREAM,               END_READ,               EndRead,    IM_IAsyn
+ DEFINE_METHOD(STREAM,               BEGIN_WRITE,            BeginWrite, IM_ArrByte_Int_Int_AsyncCallback_Object_RetIAsyncResult)
+ DEFINE_METHOD(STREAM,               END_WRITE,              EndWrite,   IM_IAsyncResult_RetVoid)
+ 
++// sbox: the parent the type loader gives a sandboxed class declared as deriving from Stream (see Stream.Sandboxed.cs)
++DEFINE_CLASS(SANDBOXED_STREAM,      IO,                     SandboxedStream)
++DEFINE_CLASS(SANDBOXED_STREAM_BRIDGE, IO,                   SandboxedStreamBridge)
++DEFINE_CLASS(MEMORY_STREAM,         IO,                     MemoryStream)
++
+ // Defined as element type alias
+ // DEFINE_CLASS(INTPTR,                System,                 IntPtr)
+ DEFINE_FIELD(INTPTR,                ZERO,                   Zero)
+diff --git a/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems b/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
+index 1c75209ada5..07eac929c08 100644
+--- a/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
++++ b/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
+@@ -562,6 +562,7 @@
+     <Compile Include="$(MSBuildThisFileDirectory)System\IO\SearchTarget.cs" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\IO\SeekOrigin.cs" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\IO\Stream.cs" />
++    <Compile Include="$(MSBuildThisFileDirectory)System\IO\Stream.Sandboxed.cs" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\IO\StreamReader.cs" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\IO\StreamWriter.cs" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\IO\StringReader.cs" />
+diff --git a/src/libraries/System.Private.CoreLib/src/System/IO/Stream.Sandboxed.cs b/src/libraries/System.Private.CoreLib/src/System/IO/Stream.Sandboxed.cs
+new file mode 100644
+index 00000000000..b25b7720214
+--- /dev/null
++++ b/src/libraries/System.Private.CoreLib/src/System/IO/Stream.Sandboxed.cs
+@@ -0,0 +1,623 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.Buffers;
++using System.Diagnostics.CodeAnalysis;
++using System.Runtime.InteropServices;
++using System.Threading;
++using System.Threading.Tasks;
++
++namespace System.IO
++{
++    // sbox: streams defined by sandboxed code.
++    //
++    // Framework code hands the Stream members it calls memory that isn't the stream's to keep or to see: arrays rented
++    // from ArrayPool<byte>.Shared, internal buffers, unfilled read buffers, stack memory, and its own streams (CopyTo).
++    // When the type loader builds a class from a sandboxed module whose parent is Stream, it makes SandboxedStream the
++    // parent instead (see ClassLoader::CreateTypeHandleForTypeDefThrowing). The class's overrides, compiled against
++    // Stream, then bind to SandboxedStream's slots, which only SandboxedStream and the class itself call, while every
++    // Stream slot that takes or hands out memory or a stream is a sealed method of SandboxedStreamBridge. Those give the
++    // overrides arrays from the sandbox's pool (SandboxedArrayPool, what ArrayPool<byte>.Shared is for sandboxed code) and
++    // copy in or out, so sandboxed code never holds or sees memory a trusted caller passed in.
++    //
++    // Non-virtual calls into Stream's own implementations of these members (base.ReadAsync(...) and the like from the
++    // sandboxed class) are sent to SandboxedStream's, so they only call the sandboxed class's slots and can't loop back
++    // through the bridge.
++    //
++    // The type loader also refuses a sandboxed class that places its own method in any of these Stream slots (an explicit
++    // override, or a class whose base is a framework Stream subclass); see ClassLoader::VerifySandboxedStreamSlots.
++
++    /// <summary>The Stream slots trusted callers reach. Each hands the sandboxed overrides arrays from the sandbox's pool.</summary>
++    internal abstract class SandboxedStreamBridge : Stream
++    {
++        // Only the type loader makes classes deriving from these, so Stream keeps their members alive for the trimmer
++        internal const DynamicallyAccessedMemberTypes KeptMembers =
++            DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.NonPublicConstructors |
++            DynamicallyAccessedMemberTypes.PublicMethods | DynamicallyAccessedMemberTypes.NonPublicMethods |
++            DynamicallyAccessedMemberTypes.NonPublicFields;
++
++        private protected SandboxedStreamBridge() { }
++
++        // The pool sandboxed code gets for ArrayPool<byte>.Shared: it shares no array with trusted code, hands out only
++        // zeroed arrays, and is bounded and trimmed on gen2. Sandboxed code may keep an array it was given, so nothing that
++        // reaches it is ever pooled for trusted code.
++        private protected static byte[] Rent(int length) => SandboxedArrayPool<byte>.s_instance.Rent(length);
++
++        private protected static void Return(byte[] array) => SandboxedArrayPool<byte>.s_instance.Return(array);
++
++        private protected static int CopyOut(byte[] rented, int read, Span<byte> destination)
++        {
++            if ((uint)read > (uint)destination.Length)
++            {
++                throw new IOException(SR.IO_StreamTooLong);
++            }
++
++            new ReadOnlySpan<byte>(rented, 0, read).CopyTo(destination);
++            return read;
++        }
++
++        // Implemented by SandboxedStream, which calls the sandboxed class's slots. Each gets an array from the pool and a count.
++        private protected abstract int ReadArrayCore(byte[] rented, int count);
++        private protected abstract int ReadSpanCore(byte[] rented, int count);
++        private protected abstract void WriteArrayCore(byte[] rented, int count);
++        private protected abstract void WriteSpanCore(byte[] rented, int count);
++        private protected abstract Task<int> ReadArrayAsyncCore(byte[] rented, int count, CancellationToken cancellationToken);
++        private protected abstract ValueTask<int> ReadMemoryAsyncCore(byte[] rented, int count, CancellationToken cancellationToken);
++        private protected abstract Task WriteArrayAsyncCore(byte[] rented, int count, CancellationToken cancellationToken);
++        private protected abstract ValueTask WriteMemoryAsyncCore(byte[] rented, int count, CancellationToken cancellationToken);
++
++        public sealed override int Read(byte[] buffer, int offset, int count)
++        {
++            ValidateBufferArguments(buffer, offset, count);
++
++            byte[] rented = Rent(count);
++            try
++            {
++                return CopyOut(rented, ReadArrayCore(rented, count), new Span<byte>(buffer, offset, count));
++            }
++            finally
++            {
++                Return(rented);
++            }
++        }
++
++        public sealed override int Read(Span<byte> buffer)
++        {
++            byte[] rented = Rent(buffer.Length);
++            try
++            {
++                return CopyOut(rented, ReadSpanCore(rented, buffer.Length), buffer);
++            }
++            finally
++            {
++                Return(rented);
++            }
++        }
++
++        public sealed override void Write(byte[] buffer, int offset, int count)
++        {
++            ValidateBufferArguments(buffer, offset, count);
++
++            byte[] rented = Rent(count);
++            try
++            {
++                new ReadOnlySpan<byte>(buffer, offset, count).CopyTo(rented);
++                WriteArrayCore(rented, count);
++            }
++            finally
++            {
++                Return(rented);
++            }
++        }
++
++        public sealed override void Write(ReadOnlySpan<byte> buffer)
++        {
++            byte[] rented = Rent(buffer.Length);
++            try
++            {
++                buffer.CopyTo(rented);
++                WriteSpanCore(rented, buffer.Length);
++            }
++            finally
++            {
++                Return(rented);
++            }
++        }
++
++        public sealed override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
++        {
++            ValidateBufferArguments(buffer, offset, count);
++
++            return cancellationToken.IsCancellationRequested ?
++                Task.FromCanceled<int>(cancellationToken) :
++                ReadArrayAsync(buffer, offset, count, cancellationToken);
++        }
++
++        private async Task<int> ReadArrayAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
++        {
++            byte[] rented = Rent(count);
++            try
++            {
++                int read = await ReadArrayAsyncCore(rented, count, cancellationToken).ConfigureAwait(false);
++                return CopyOut(rented, read, new Span<byte>(buffer, offset, count));
++            }
++            finally
++            {
++                Return(rented);
++            }
++        }
++
++        public sealed override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
++        {
++            byte[] rented = Rent(buffer.Length);
++            try
++            {
++                int read = await ReadMemoryAsyncCore(rented, buffer.Length, cancellationToken).ConfigureAwait(false);
++                return CopyOut(rented, read, buffer.Span);
++            }
++            finally
++            {
++                Return(rented);
++            }
++        }
++
++        public sealed override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
++        {
++            ValidateBufferArguments(buffer, offset, count);
++
++            if (cancellationToken.IsCancellationRequested)
++            {
++                return Task.FromCanceled(cancellationToken);
++            }
++
++            byte[] rented = Rent(count);
++            new ReadOnlySpan<byte>(buffer, offset, count).CopyTo(rented);
++            return WriteArrayAsync(rented, count, cancellationToken);
++        }
++
++        private async Task WriteArrayAsync(byte[] rented, int count, CancellationToken cancellationToken)
++        {
++            try
++            {
++                await WriteArrayAsyncCore(rented, count, cancellationToken).ConfigureAwait(false);
++            }
++            finally
++            {
++                Return(rented);
++            }
++        }
++
++        public sealed override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
++        {
++            byte[] rented = Rent(buffer.Length);
++            buffer.Span.CopyTo(rented);
++            return WriteMemoryAsync(rented, buffer.Length, cancellationToken);
++        }
++
++        private async ValueTask WriteMemoryAsync(byte[] rented, int count, CancellationToken cancellationToken)
++        {
++            try
++            {
++                await WriteMemoryAsyncCore(rented, count, cancellationToken).ConfigureAwait(false);
++            }
++            finally
++            {
++                Return(rented);
++            }
++        }
++
++        // Stream's copy loops, through the slots above: the destination never reaches sandboxed code, and the array it is
++        // given is one sandboxed code never sees.
++        public sealed override void CopyTo(Stream destination, int bufferSize)
++        {
++            ValidateCopyToArguments(destination, bufferSize);
++            if (!CanRead)
++            {
++                if (CanWrite)
++                {
++                    ThrowHelper.ThrowNotSupportedException_UnreadableStream();
++                }
++
++                ThrowHelper.ThrowObjectDisposedException_StreamClosed(GetType().Name);
++            }
++
++            byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
++            try
++            {
++                int bytesRead;
++                while ((bytesRead = Read(buffer, 0, buffer.Length)) != 0)
++                {
++                    destination.Write(buffer, 0, bytesRead);
++                }
++            }
++            finally
++            {
++                ArrayPool<byte>.Shared.Return(buffer);
++            }
++        }
++
++        public sealed override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
++        {
++            ValidateCopyToArguments(destination, bufferSize);
++            if (!CanRead)
++            {
++                if (CanWrite)
++                {
++                    ThrowHelper.ThrowNotSupportedException_UnreadableStream();
++                }
++
++                ThrowHelper.ThrowObjectDisposedException_StreamClosed(GetType().Name);
++            }
++
++            return Core(this, destination, bufferSize, cancellationToken);
++
++            static async Task Core(Stream source, Stream destination, int bufferSize, CancellationToken cancellationToken)
++            {
++                byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
++                try
++                {
++                    int bytesRead;
++                    while ((bytesRead = await source.ReadAsync(new Memory<byte>(buffer), cancellationToken).ConfigureAwait(false)) != 0)
++                    {
++                        await destination.WriteAsync(new ReadOnlyMemory<byte>(buffer, 0, bytesRead), cancellationToken).ConfigureAwait(false);
++                    }
++                }
++                finally
++                {
++                    ArrayPool<byte>.Shared.Return(buffer);
++                }
++            }
++        }
++
++        // Begin/End run the async slots above, so the sandboxed class's own Begin/End are only reached through its
++        // ReadAsync/WriteAsync (SandboxedStream's defaults use them when it overrides them) or its own calls.
++        public sealed override IAsyncResult BeginRead(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state) =>
++            TaskToAsyncResult.Begin(ReadAsync(buffer, offset, count, CancellationToken.None), callback, state);
++
++        public sealed override int EndRead(IAsyncResult asyncResult) =>
++            TaskToAsyncResult.End<int>(asyncResult);
++
++        public sealed override IAsyncResult BeginWrite(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state) =>
++            TaskToAsyncResult.Begin(WriteAsync(buffer, offset, count, CancellationToken.None), callback, state);
++
++        public sealed override void EndWrite(IAsyncResult asyncResult) =>
++            TaskToAsyncResult.End(asyncResult);
++    }
++
++    /// <summary>
++    /// The parent the type loader gives a sandboxed class declared as deriving from Stream. Its members, which hide
++    /// Stream's, are the slots that class's overrides bind to, and their bodies are Stream's defaults for them, calling
++    /// only these slots.
++    /// </summary>
++    internal abstract class SandboxedStream : SandboxedStreamBridge
++    {
++        private const int OverridesComputed = 1;
++        private const int OverridesSpanRead = 2;
++        private const int OverridesSpanWrite = 4;
++        private const int OverridesBeginEndRead = 8;
++        private const int OverridesBeginEndWrite = 16;
++
++        // The sandboxed class's constructors call Stream's, not this one, so nothing here may need initializing
++        private int _overrides;
++
++        private protected SandboxedStream() { }
++
++        public new abstract int Read(byte[] buffer, int offset, int count);
++
++        public new abstract void Write(byte[] buffer, int offset, int count);
++
++        public new virtual int Read(Span<byte> buffer) => BaseRead(buffer);
++
++        public new virtual void Write(ReadOnlySpan<byte> buffer) => BaseWrite(buffer);
++
++        public new virtual Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
++            BaseReadAsync(buffer, offset, count, cancellationToken);
++
++        public new virtual ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
++            BaseReadAsync(buffer, cancellationToken);
++
++        public new virtual Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
++            BaseWriteAsync(buffer, offset, count, cancellationToken);
++
++        public new virtual ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
++            BaseWriteAsync(buffer, cancellationToken);
++
++        public new virtual void CopyTo(Stream destination, int bufferSize) => BaseCopyTo(destination, bufferSize);
++
++        public new virtual Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken) =>
++            BaseCopyToAsync(destination, bufferSize, cancellationToken);
++
++        public new virtual IAsyncResult BeginRead(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state) =>
++            BaseBeginRead(buffer, offset, count, callback, state);
++
++        public new virtual int EndRead(IAsyncResult asyncResult) => BaseEndRead(asyncResult);
++
++        public new virtual IAsyncResult BeginWrite(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state) =>
++            BaseBeginWrite(buffer, offset, count, callback, state);
++
++        public new virtual void EndWrite(IAsyncResult asyncResult) => BaseEndWrite(asyncResult);
++
++        //
++        // What the bridge calls
++        //
++
++        private protected sealed override int ReadArrayCore(byte[] rented, int count) => Read(rented, 0, count);
++
++        private protected sealed override int ReadSpanCore(byte[] rented, int count) =>
++            (Overrides & OverridesSpanRead) != 0 ? Read(new Span<byte>(rented, 0, count)) : Read(rented, 0, count);
++
++        private protected sealed override void WriteArrayCore(byte[] rented, int count) => Write(rented, 0, count);
++
++        private protected sealed override void WriteSpanCore(byte[] rented, int count)
++        {
++            if ((Overrides & OverridesSpanWrite) != 0)
++            {
++                Write(new ReadOnlySpan<byte>(rented, 0, count));
++            }
++            else
++            {
++                Write(rented, 0, count);
++            }
++        }
++
++        private protected sealed override Task<int> ReadArrayAsyncCore(byte[] rented, int count, CancellationToken cancellationToken) =>
++            ReadAsync(rented, 0, count, cancellationToken);
++
++        private protected sealed override ValueTask<int> ReadMemoryAsyncCore(byte[] rented, int count, CancellationToken cancellationToken) =>
++            ReadAsync(new Memory<byte>(rented, 0, count), cancellationToken);
++
++        private protected sealed override Task WriteArrayAsyncCore(byte[] rented, int count, CancellationToken cancellationToken) =>
++            WriteAsync(rented, 0, count, cancellationToken);
++
++        private protected sealed override ValueTask WriteMemoryAsyncCore(byte[] rented, int count, CancellationToken cancellationToken) =>
++            WriteAsync(new ReadOnlyMemory<byte>(rented, 0, count), cancellationToken);
++
++        //
++        // Stream's defaults, on these slots. Stream's own implementations send calls on a sandboxed stream here.
++        //
++
++        internal int BaseRead(Span<byte> buffer)
++        {
++            byte[] rented = Rent(buffer.Length);
++            try
++            {
++                return CopyOut(rented, Read(rented, 0, buffer.Length), buffer);
++            }
++            finally
++            {
++                Return(rented);
++            }
++        }
++
++        internal void BaseWrite(ReadOnlySpan<byte> buffer)
++        {
++            byte[] rented = Rent(buffer.Length);
++            try
++            {
++                buffer.CopyTo(rented);
++                Write(rented, 0, buffer.Length);
++            }
++            finally
++            {
++                Return(rented);
++            }
++        }
++
++        internal Task<int> BaseReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
++        {
++            if (cancellationToken.IsCancellationRequested)
++            {
++                return Task.FromCanceled<int>(cancellationToken);
++            }
++
++            return (Overrides & OverridesBeginEndRead) != 0 ?
++                Task<int>.Factory.FromAsync(BeginRead, EndRead, buffer, offset, count, null) :
++                SerializedRead(buffer, offset, count);
++        }
++
++        internal ValueTask<int> BaseReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
++        {
++            if (MemoryMarshal.TryGetArray(buffer, out ArraySegment<byte> array))
++            {
++                return new ValueTask<int>(ReadAsync(array.Array!, array.Offset, array.Count, cancellationToken));
++            }
++
++            byte[] rented = Rent(buffer.Length);
++            return FinishReadAsync(ReadAsync(rented, 0, buffer.Length, cancellationToken), rented, buffer);
++
++            static async ValueTask<int> FinishReadAsync(Task<int> readTask, byte[] rented, Memory<byte> destination)
++            {
++                try
++                {
++                    return CopyOut(rented, await readTask.ConfigureAwait(false), destination.Span);
++                }
++                finally
++                {
++                    Return(rented);
++                }
++            }
++        }
++
++        internal Task BaseWriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
++        {
++            if (cancellationToken.IsCancellationRequested)
++            {
++                return Task.FromCanceled(cancellationToken);
++            }
++
++            return (Overrides & OverridesBeginEndWrite) != 0 ?
++                Task.Factory.FromAsync(BeginWrite, EndWrite, buffer, offset, count, null) :
++                SerializedWrite(buffer, offset, count);
++        }
++
++        internal ValueTask BaseWriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
++        {
++            if (MemoryMarshal.TryGetArray(buffer, out ArraySegment<byte> array))
++            {
++                return new ValueTask(WriteAsync(array.Array!, array.Offset, array.Count, cancellationToken));
++            }
++
++            byte[] rented = Rent(buffer.Length);
++            buffer.Span.CopyTo(rented);
++            return new ValueTask(FinishWriteAsync(WriteAsync(rented, 0, buffer.Length, cancellationToken), rented));
++
++            static async Task FinishWriteAsync(Task writeTask, byte[] rented)
++            {
++                try
++                {
++                    await writeTask.ConfigureAwait(false);
++                }
++                finally
++                {
++                    Return(rented);
++                }
++            }
++        }
++
++        internal void BaseCopyTo(Stream destination, int bufferSize)
++        {
++            ValidateCopyToArguments(destination, bufferSize);
++            if (!CanRead)
++            {
++                if (CanWrite)
++                {
++                    ThrowHelper.ThrowNotSupportedException_UnreadableStream();
++                }
++
++                ThrowHelper.ThrowObjectDisposedException_StreamClosed(GetType().Name);
++            }
++
++            byte[] rented = Rent(bufferSize);
++            try
++            {
++                int bytesRead;
++                while ((bytesRead = Read(rented, 0, rented.Length)) != 0)
++                {
++                    destination.Write(rented, 0, bytesRead);
++                }
++            }
++            finally
++            {
++                Return(rented);
++            }
++        }
++
++        internal Task BaseCopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
++        {
++            ValidateCopyToArguments(destination, bufferSize);
++            if (!CanRead)
++            {
++                if (CanWrite)
++                {
++                    ThrowHelper.ThrowNotSupportedException_UnreadableStream();
++                }
++
++                ThrowHelper.ThrowObjectDisposedException_StreamClosed(GetType().Name);
++            }
++
++            return Core(this, destination, bufferSize, cancellationToken);
++
++            static async Task Core(SandboxedStream source, Stream destination, int bufferSize, CancellationToken cancellationToken)
++            {
++                byte[] rented = Rent(bufferSize);
++                try
++                {
++                    int bytesRead;
++                    while ((bytesRead = await source.ReadAsync(new Memory<byte>(rented), cancellationToken).ConfigureAwait(false)) != 0)
++                    {
++                        await destination.WriteAsync(new ReadOnlyMemory<byte>(rented, 0, bytesRead), cancellationToken).ConfigureAwait(false);
++                    }
++                }
++                finally
++                {
++                    Return(rented);
++                }
++            }
++        }
++
++        internal IAsyncResult BaseBeginRead(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state)
++        {
++            ValidateBufferArguments(buffer, offset, count);
++            if (!CanRead)
++            {
++                ThrowHelper.ThrowNotSupportedException_UnreadableStream();
++            }
++
++            return TaskToAsyncResult.Begin(SerializedRead(buffer, offset, count), callback, state);
++        }
++
++        internal static int BaseEndRead(IAsyncResult asyncResult) => TaskToAsyncResult.End<int>(asyncResult);
++
++        internal IAsyncResult BaseBeginWrite(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state)
++        {
++            ValidateBufferArguments(buffer, offset, count);
++            if (!CanWrite)
++            {
++                ThrowHelper.ThrowNotSupportedException_UnwritableStream();
++            }
++
++            return TaskToAsyncResult.Begin(SerializedWrite(buffer, offset, count), callback, state);
++        }
++
++        internal static void BaseEndWrite(IAsyncResult asyncResult) => TaskToAsyncResult.End(asyncResult);
++
++        // Like Stream's default async calls: one at a time, on the thread pool
++        private async Task<int> SerializedRead(byte[] buffer, int offset, int count)
++        {
++            SemaphoreSlim semaphore = EnsureAsyncActiveSemaphoreInitialized();
++            await semaphore.WaitAsync().ConfigureAwait(false);
++            try
++            {
++                return await Task.Run(() => Read(buffer, offset, count)).ConfigureAwait(false);
++            }
++            finally
++            {
++                semaphore.Release();
++            }
++        }
++
++        private async Task SerializedWrite(byte[] buffer, int offset, int count)
++        {
++            SemaphoreSlim semaphore = EnsureAsyncActiveSemaphoreInitialized();
++            await semaphore.WaitAsync().ConfigureAwait(false);
++            try
++            {
++                await Task.Run(() => Write(buffer, offset, count)).ConfigureAwait(false);
++            }
++            finally
++            {
++                semaphore.Release();
++            }
++        }
++
++        //
++        // Which of the optional slots the sandboxed class overrides, so the bridge calls the overload it implements
++        //
++
++        private delegate int SpanReader(Span<byte> buffer);
++        private delegate void SpanWriter(ReadOnlySpan<byte> buffer);
++
++        private int Overrides
++        {
++            get
++            {
++                int overrides = _overrides;
++                if (overrides == 0)
++                {
++                    overrides = OverridesComputed |
++                        (IsOverridden(new SpanReader(Read)) ? OverridesSpanRead : 0) |
++                        (IsOverridden(new SpanWriter(Write)) ? OverridesSpanWrite : 0) |
++                        (IsOverridden(new Func<byte[], int, int, AsyncCallback?, object?, IAsyncResult>(BeginRead)) ||
++                         IsOverridden(new Func<IAsyncResult, int>(EndRead)) ? OverridesBeginEndRead : 0) |
++                        (IsOverridden(new Func<byte[], int, int, AsyncCallback?, object?, IAsyncResult>(BeginWrite)) ||
++                         IsOverridden(new Action<IAsyncResult>(EndWrite)) ? OverridesBeginEndWrite : 0);
++                    _overrides = overrides;
++                }
++
++                return overrides;
++
++                static bool IsOverridden(Delegate slot) => slot.Method.DeclaringType != typeof(SandboxedStream);
++            }
++        }
++    }
++}
+diff --git a/src/libraries/System.Private.CoreLib/src/System/IO/Stream.cs b/src/libraries/System.Private.CoreLib/src/System/IO/Stream.cs
+index b04fae4200e..9c6a3527611 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/IO/Stream.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/IO/Stream.cs
+@@ -50,6 +50,13 @@ public virtual int WriteTimeout
+ 
+         public virtual void CopyTo(Stream destination, int bufferSize)
+         {
++            // sbox: a sandboxed class calling Stream's implementation gets SandboxedStream's (Stream.Sandboxed.cs)
++            if (this is SandboxedStream sandboxed)
++            {
++                sandboxed.BaseCopyTo(destination, bufferSize);
++                return;
++            }
++
+             ValidateCopyToArguments(destination, bufferSize);
+             if (!CanRead)
+             {
+@@ -84,6 +91,12 @@ public virtual void CopyTo(Stream destination, int bufferSize)
+ 
+         public virtual Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+         {
++            // sbox: a sandboxed class calling Stream's implementation gets SandboxedStream's (Stream.Sandboxed.cs)
++            if (this is SandboxedStream sandboxed)
++            {
++                return sandboxed.BaseCopyToAsync(destination, bufferSize, cancellationToken);
++            }
++
+             ValidateCopyToArguments(destination, bufferSize);
+             if (!CanRead)
+             {
+@@ -197,7 +210,10 @@ public virtual Task FlushAsync(CancellationToken cancellationToken) =>
+         protected virtual WaitHandle CreateWaitHandle() => new ManualResetEvent(false);
+ 
+         public virtual IAsyncResult BeginRead(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state) =>
+-            BeginReadInternal(buffer, offset, count, callback, state, serializeAsynchronously: false, apm: true);
++            // sbox: a sandboxed class calling Stream's implementation gets SandboxedStream's (Stream.Sandboxed.cs)
++            this is SandboxedStream sandboxed ?
++                sandboxed.BaseBeginRead(buffer, offset, count, callback, state) :
++                BeginReadInternal(buffer, offset, count, callback, state, serializeAsynchronously: false, apm: true);
+ 
+         internal Task<int> BeginReadInternal(
+             byte[] buffer, int offset, int count, AsyncCallback? callback, object? state,
+@@ -273,6 +289,12 @@ internal Task<int> BeginReadInternal(
+ 
+         public virtual int EndRead(IAsyncResult asyncResult)
+         {
++            // sbox: a sandboxed class calling Stream's implementation gets SandboxedStream's (Stream.Sandboxed.cs)
++            if (this is SandboxedStream)
++            {
++                return SandboxedStream.BaseEndRead(asyncResult);
++            }
++
+             if (asyncResult is null)
+             {
+                 ThrowHelper.ThrowArgumentNullException(ExceptionArgument.asyncResult);
+@@ -302,12 +324,20 @@ public virtual int EndRead(IAsyncResult asyncResult)
+         public Task<int> ReadAsync(byte[] buffer, int offset, int count) => ReadAsync(buffer, offset, count, CancellationToken.None);
+ 
+         public virtual Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
++            // sbox: a sandboxed class calling Stream's implementation gets SandboxedStream's (Stream.Sandboxed.cs)
++            this is SandboxedStream sandboxed ? sandboxed.BaseReadAsync(buffer, offset, count, cancellationToken) :
+             cancellationToken.IsCancellationRequested ?
+                 Task.FromCanceled<int>(cancellationToken) :
+                 BeginEndReadAsync(buffer, offset, count);
+ 
+         public virtual ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+         {
++            // sbox: a sandboxed class calling Stream's implementation gets SandboxedStream's (Stream.Sandboxed.cs)
++            if (this is SandboxedStream sandboxed)
++            {
++                return sandboxed.BaseReadAsync(buffer, cancellationToken);
++            }
++
+             if (MemoryMarshal.TryGetArray(buffer, out ArraySegment<byte> array))
+             {
+                 return new ValueTask<int>(ReadAsync(array.Array!, array.Offset, array.Count, cancellationToken));
+@@ -473,7 +503,10 @@ private Task<int> BeginEndReadAsync(byte[] buffer, int offset, int count)
+         }
+ 
+         public virtual IAsyncResult BeginWrite(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state) =>
+-            BeginWriteInternal(buffer, offset, count, callback, state, serializeAsynchronously: false, apm: true);
++            // sbox: a sandboxed class calling Stream's implementation gets SandboxedStream's (Stream.Sandboxed.cs)
++            this is SandboxedStream sandboxed ?
++                sandboxed.BaseBeginWrite(buffer, offset, count, callback, state) :
++                BeginWriteInternal(buffer, offset, count, callback, state, serializeAsynchronously: false, apm: true);
+ 
+         internal Task BeginWriteInternal(
+             byte[] buffer, int offset, int count, AsyncCallback? callback, object? state,
+@@ -592,6 +625,13 @@ private void FinishTrackingAsyncOperation(ReadWriteTask task)
+ 
+         public virtual void EndWrite(IAsyncResult asyncResult)
+         {
++            // sbox: a sandboxed class calling Stream's implementation gets SandboxedStream's (Stream.Sandboxed.cs)
++            if (this is SandboxedStream)
++            {
++                SandboxedStream.BaseEndWrite(asyncResult);
++                return;
++            }
++
+             if (asyncResult is null)
+             {
+                 ThrowHelper.ThrowArgumentNullException(ExceptionArgument.asyncResult);
+@@ -724,6 +764,8 @@ void ITaskCompletionAction.Invoke(Task completingTask)
+         public Task WriteAsync(byte[] buffer, int offset, int count) => WriteAsync(buffer, offset, count, CancellationToken.None);
+ 
+         public virtual Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
++            // sbox: a sandboxed class calling Stream's implementation gets SandboxedStream's (Stream.Sandboxed.cs)
++            this is SandboxedStream sandboxed ? sandboxed.BaseWriteAsync(buffer, offset, count, cancellationToken) :
+             // If cancellation was requested, bail early with an already completed task.
+             // Otherwise, return a task that represents the Begin/End methods.
+             cancellationToken.IsCancellationRequested ?
+@@ -732,6 +774,12 @@ public virtual Task WriteAsync(byte[] buffer, int offset, int count, Cancellatio
+ 
+         public virtual ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+         {
++            // sbox: a sandboxed class calling Stream's implementation gets SandboxedStream's (Stream.Sandboxed.cs)
++            if (this is SandboxedStream sandboxed)
++            {
++                return sandboxed.BaseWriteAsync(buffer, cancellationToken);
++            }
++
+             if (MemoryMarshal.TryGetArray(buffer, out ArraySegment<byte> array))
+             {
+                 return new ValueTask(WriteAsync(array.Array!, array.Offset, array.Count, cancellationToken));
+@@ -780,8 +828,18 @@ private Task BeginEndWriteAsync(byte[] buffer, int offset, int count)
+ 
+         public abstract int Read(byte[] buffer, int offset, int count);
+ 
++        // sbox: the type loader makes SandboxedStream the base of a sandboxed class declared as deriving from Stream,
++        // and nothing in this assembly creates one, so its members are kept here
++        [DynamicDependency(SandboxedStreamBridge.KeptMembers, typeof(SandboxedStream))]
++        [DynamicDependency(SandboxedStreamBridge.KeptMembers, typeof(SandboxedStreamBridge))]
+         public virtual int Read(Span<byte> buffer)
+         {
++            // sbox: a sandboxed class calling Stream's implementation gets SandboxedStream's (Stream.Sandboxed.cs)
++            if (this is SandboxedStream sandboxed)
++            {
++                return sandboxed.BaseRead(buffer);
++            }
++
+             byte[] sharedBuffer = ArrayPool<byte>.Shared.Rent(buffer.Length);
+             try
+             {
+@@ -914,6 +972,13 @@ private int ReadAtLeastCore(Span<byte> buffer, int minimumBytes, bool throwOnEnd
+ 
+         public virtual void Write(ReadOnlySpan<byte> buffer)
+         {
++            // sbox: a sandboxed class calling Stream's implementation gets SandboxedStream's (Stream.Sandboxed.cs)
++            if (this is SandboxedStream sandboxed)
++            {
++                sandboxed.BaseWrite(buffer);
++                return;
++            }
++
+             byte[] sharedBuffer = ArrayPool<byte>.Shared.Rent(buffer.Length);
+             try
+             {

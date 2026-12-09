@@ -14,6 +14,12 @@ The patches are `*.patch` files from `git format-patch`, applied in file name or
 | 0005 | `Enumerable.Concat` and `SelectMany` never hand an array rented from `ArrayPool<T>.Shared` to a collection's `CopyTo` |
 | 0006–0007 | A host marks an `AssemblyLoadContext` sandboxed before anything loads into it, and the VM knows at JIT time whether the IL it compiles is sandboxed. sbox marks its package contexts |
 | 0008 | Sandboxed code gets a separate, zeroing pool from `ArrayPool<T>.Shared` |
+| 0009–0011 | A sandboxed class declared as deriving from `Stream` gets an internal bridge class as its parent, so framework callers never hand it their own buffers or streams. A sandboxed subclass of a framework stream that overrides a buffer-taking member is refused at load |
+| 0012 | An override of `Random.NextBytes` only ever gets memory it filled itself |
+| 0013–0015 | IL the VM generates as a sandboxed method's body counts as sandboxed. Sandboxed code can't use `UnsafeAccessor`, P/Invoke, unmanaged `calli` or COM |
+| 0016–0017, 0021 | A `JsonDocument` holds arrays the GC owns, and a JSON converter that can be sandboxed code never gets a pooled or cached writer |
+| 0018–0020 | `DeflateStream` keeps its buffer and zlib state until its last operation ends, and neither zlib nor the inflater keeps reading a caller's buffer after the call |
+| 0022–0024 | JIT: a bounds check, or a length used as one, is never taken from a different load of a field than the array being accessed |
 
 ## Building
 

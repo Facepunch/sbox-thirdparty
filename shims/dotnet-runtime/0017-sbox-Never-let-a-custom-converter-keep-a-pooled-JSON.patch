@@ -1,0 +1,412 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 17:37:29 +0000
+Subject: sbox: Never let a custom converter keep a pooled JSON writer
+
+JsonSerializer and JsonNode serialize through a Utf8JsonWriter that a
+thread-static cache reuses, writing into a PooledByteBufferWriter whose
+arrays come from ArrayPool<byte>.Shared, and they hand that writer to
+custom converters. A converter can keep it and write through it later from
+another thread: into the next serialization that thread makes with the
+cached writer, or into a rented array, mid-write or after the buffer has
+gone back to the pool. Untrusted code in-process can define converters.
+
+Before a converter from outside System.Text.Json is passed a writer, the
+writer is exposed: if it writes into a PooledByteBufferWriter, what has
+been written moves into an array the GC owns and the buffer stops renting,
+so no array the converter can reach goes back to a pool. The cache drops
+an exposed writer and its buffer and makes fresh ones. Built-in converters
+expose nothing, and a serialization only pays from its first external
+converter on: plain arrays for the rest of its output, and new cache
+instances afterwards.
+
+PooledByteBufferWriter.cs is also compiled into
+Microsoft.Extensions.Logging.Console, which doesn't call StopPooling.
+---
+ .../Text/Json/PooledByteBufferWriter.cs       | 30 +++++-
+ .../FSharp/FSharpOptionConverter.cs           |  1 +
+ .../FSharp/FSharpValueOptionConverter.cs      |  1 +
+ .../Text/Json/Serialization/JsonConverter.cs  | 12 +++
+ .../Json/Serialization/JsonConverterOfT.cs    |  5 +
+ .../Metadata/JsonPropertyInfoOfT.cs           |  1 +
+ .../System/Text/Json/Writer/Utf8JsonWriter.cs | 38 ++++++++
+ .../Text/Json/Writer/Utf8JsonWriterCache.cs   | 22 ++++-
+ .../CustomConverterTests.KeptWriter.cs        | 93 +++++++++++++++++++
+ .../System.Text.Json.Tests.csproj             |  1 +
+ 10 files changed, 200 insertions(+), 4 deletions(-)
+ create mode 100644 src/libraries/System.Text.Json/tests/System.Text.Json.Tests/Serialization/CustomConverterTests/CustomConverterTests.KeptWriter.cs
+
+diff --git a/src/libraries/Common/src/System/Text/Json/PooledByteBufferWriter.cs b/src/libraries/Common/src/System/Text/Json/PooledByteBufferWriter.cs
+index 3b3ad2cce57..ea7dffcae75 100644
+--- a/src/libraries/Common/src/System/Text/Json/PooledByteBufferWriter.cs
++++ b/src/libraries/Common/src/System/Text/Json/PooledByteBufferWriter.cs
+@@ -16,6 +16,7 @@ internal sealed class PooledByteBufferWriter : PipeWriter, IDisposable
+ 
+         private ArrayBuffer _buffer;
+         private readonly Stream? _stream;
++        private bool _isPooled = true;
+ 
+         public PooledByteBufferWriter(int initialCapacity)
+         {
+@@ -35,10 +36,37 @@ public PooledByteBufferWriter(int initialCapacity, Stream stream) : this(initial
+ 
+         public void Clear() => _buffer.Discard(_buffer.ActiveLength);
+ 
+-        public void ClearAndReturnBuffers() => _buffer.ClearAndReturnBuffer();
++        public void ClearAndReturnBuffers()
++        {
++            Debug.Assert(_isPooled);
++            _buffer.ClearAndReturnBuffer();
++        }
+ 
+         public void Dispose() => _buffer.Dispose();
+ 
++        /// <summary>
++        /// Moves what has been written to an array the GC owns, returns the rented array, and from then on grows with
++        /// arrays the GC owns. Called once code that can outlive the buffer may reach it: such code can go on writing into
++        /// it, from any thread and after it's done with, but never into an array the pool gives someone else.
++        /// </summary>
++        public void StopPooling()
++        {
++            if (!_isPooled)
++            {
++                return;
++            }
++
++            _isPooled = false;
++
++            int length = _buffer.ActiveLength;
++            byte[] owned = new byte[(int)Math.Min(0x7FFFFFC7, Math.Max(MinimumBufferSize, 2L * length))];
++            _buffer.ActiveSpan.CopyTo(owned);
++
++            _buffer.Dispose();
++            _buffer = new ArrayBuffer(owned);
++            _buffer.Commit(length);
++        }
++
+         public void InitializeEmptyInstance(int initialCapacity)
+         {
+             Debug.Assert(initialCapacity > 0);
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/FSharp/FSharpOptionConverter.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/FSharp/FSharpOptionConverter.cs
+index 905da122174..237a24a2853 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/FSharp/FSharpOptionConverter.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/FSharp/FSharpOptionConverter.cs
+@@ -76,6 +76,7 @@ public override void Write(Utf8JsonWriter writer, TOption value, JsonSerializerO
+             else
+             {
+                 TElement element = _optionValueGetter(value);
++                _elementConverter.ExposeWriterIfExternal(writer);
+                 _elementConverter.Write(writer, element, options);
+             }
+         }
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/FSharp/FSharpValueOptionConverter.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/FSharp/FSharpValueOptionConverter.cs
+index b74d89a01a1..e796d764d96 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/FSharp/FSharpValueOptionConverter.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/FSharp/FSharpValueOptionConverter.cs
+@@ -78,6 +78,7 @@ public override void Write(Utf8JsonWriter writer, TValueOption value, JsonSerial
+             else
+             {
+                 TElement element = _optionValueGetter(ref value);
++                _elementConverter.ExposeWriterIfExternal(writer);
+                 _elementConverter.Write(writer, element, options);
+             }
+         }
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonConverter.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonConverter.cs
+index 2e8c8eb81e4..6f1fb0307f7 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonConverter.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonConverter.cs
+@@ -185,6 +185,18 @@ internal JsonConverter<TTarget> CreateCastingConverter<TTarget>()
+         /// </summary>
+         internal bool IsInternalConverter { get; init; }
+ 
++        /// <summary>
++        /// Called before passing <paramref name="writer"/> to this converter's Write or WriteAsPropertyName: unless the
++        /// converter is built-in, that is code which can keep the writer (see <see cref="Utf8JsonWriter.Expose"/>).
++        /// </summary>
++        internal void ExposeWriterIfExternal(Utf8JsonWriter writer)
++        {
++            if (!IsInternalConverter)
++            {
++                writer.Expose();
++            }
++        }
++
+         /// <summary>
+         /// Whether the converter is built-in and handles a number type.
+         /// </summary>
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonConverterOfT.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonConverterOfT.cs
+index d616d0abf6e..c5292cf2bbd 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonConverterOfT.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonConverterOfT.cs
+@@ -77,6 +77,7 @@ public virtual bool HandleNull
+         internal sealed override void WriteAsObject(Utf8JsonWriter writer, object? value, JsonSerializerOptions options)
+         {
+             T valueOfT = JsonSerializer.UnboxOnWrite<T>(value)!;
++            ExposeWriterIfExternal(writer);
+             Write(writer, valueOfT, options);
+         }
+ 
+@@ -91,6 +92,7 @@ internal sealed override bool OnTryWriteAsObject(Utf8JsonWriter writer, object?
+         internal sealed override void WriteAsPropertyNameAsObject(Utf8JsonWriter writer, object? value, JsonSerializerOptions options)
+         {
+             T valueOfT = JsonSerializer.UnboxOnWrite<T>(value)!;
++            ExposeWriterIfExternal(writer);
+             WriteAsPropertyName(writer, valueOfT, options);
+         }
+ 
+@@ -121,6 +123,7 @@ internal virtual bool OnTryWrite(Utf8JsonWriter writer,
+             JsonSerializerOptions options,
+             ref WriteStack state)
+         {
++            ExposeWriterIfExternal(writer);
+             Write(writer, value, options);
+             return true;
+         }
+@@ -351,6 +354,7 @@ internal bool TryWrite(Utf8JsonWriter writer, in T? value, JsonSerializerOptions
+                 }
+                 else
+                 {
++                    ExposeWriterIfExternal(writer);
+                     Write(writer, value, options);
+                 }
+ 
+@@ -663,6 +667,7 @@ internal virtual void WriteAsPropertyNameCore(Utf8JsonWriter writer, [DisallowNu
+             }
+ 
+             int originalDepth = writer.CurrentDepth;
++            ExposeWriterIfExternal(writer);
+             WriteAsPropertyName(writer, value, options);
+             if (originalDepth != writer.CurrentDepth || writer.TokenType != JsonTokenType.PropertyName)
+             {
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Metadata/JsonPropertyInfoOfT.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Metadata/JsonPropertyInfoOfT.cs
+index a9bc21f9c13..1311243acf5 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Metadata/JsonPropertyInfoOfT.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Metadata/JsonPropertyInfoOfT.cs
+@@ -223,6 +223,7 @@ value is not null &&
+                     }
+ 
+                     int originalDepth = writer.CurrentDepth;
++                    EffectiveConverter.ExposeWriterIfExternal(writer);
+                     EffectiveConverter.Write(writer, value, Options);
+                     if (originalDepth != writer.CurrentDepth)
+                     {
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Writer/Utf8JsonWriter.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Writer/Utf8JsonWriter.cs
+index a03476fecd9..833f6591fb4 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Writer/Utf8JsonWriter.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Writer/Utf8JsonWriter.cs
+@@ -83,6 +83,9 @@ private struct Inline3ByteArray
+         // A length of 1 will emit LF for indented writes, a length of 2 will emit CRLF. Other values are invalid.
+         private int _newLineLength;
+ 
++        // Set once the writer has been passed to code outside this library, which can keep it (see Expose).
++        private bool _isExposed;
++
+         /// <summary>
+         /// Returns the amount of bytes written by the <see cref="Utf8JsonWriter"/> so far
+         /// that have not yet been flushed to the output and committed.
+@@ -406,6 +409,41 @@ internal void ConfigureForCacheReuse(IBufferWriter<byte> bufferWriter, JsonWrite
+ 
+         internal static Utf8JsonWriter CreateEmptyInstanceForCaching() => new Utf8JsonWriter();
+ 
++        internal bool IsExposed => _isExposed;
++
++        /// <summary>
++        /// Called before the writer is passed to code outside this library, such as a custom converter. That code can keep
++        /// the writer and write through it later, from any thread, so from here on the writer must not reach memory this
++        /// library rents: a buffer of this library's that it writes into stops pooling, and Utf8JsonWriterCache stops
++        /// reusing the writer.
++        /// </summary>
++        internal void Expose()
++        {
++            if (!_isExposed)
++            {
++                ExposeCore();
++            }
++        }
++
++        private void ExposeCore()
++        {
++            _isExposed = true;
++
++            if (_output is PooledByteBufferWriter pooledOutput)
++            {
++                // Commit the pending bytes, so that the copy has them and nothing here still points into the rented array
++                if (BytesPending != 0)
++                {
++                    pooledOutput.Advance(BytesPending);
++                    BytesCommitted += BytesPending;
++                    BytesPending = 0;
++                }
++
++                _memory = default;
++                pooledOutput.StopPooling();
++            }
++        }
++
+         private void ResetHelper()
+         {
+             BytesPending = default;
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Writer/Utf8JsonWriterCache.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Writer/Utf8JsonWriterCache.cs
+index 43409183085..c4a6bcb931c 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Writer/Utf8JsonWriterCache.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Writer/Utf8JsonWriterCache.cs
+@@ -61,16 +61,27 @@ public static Utf8JsonWriter RentWriter(JsonSerializerOptions options, IBufferWr
+             return writer;
+         }
+ 
++        // A writer that was exposed to code outside this library (see Utf8JsonWriter.Expose) may still be held there, and
++        // through it its buffer, whose memory the GC now owns: neither is reused, and the cache takes fresh instances.
+         public static void ReturnWriterAndBuffer(Utf8JsonWriter writer, PooledByteBufferWriter bufferWriter)
+         {
+             Debug.Assert(t_threadLocalState is not null);
+             ThreadLocalState state = t_threadLocalState;
+ 
+             writer.ResetAllStateForCacheReuse();
+-            bufferWriter.ClearAndReturnBuffers();
++            if (!writer.IsExposed)
++            {
++                bufferWriter.ClearAndReturnBuffers();
++            }
+ 
+             int rentedWriters = --state.RentedWriters;
+             Debug.Assert((rentedWriters == 0) == (ReferenceEquals(state.BufferWriter, bufferWriter) && ReferenceEquals(state.Writer, writer)));
++
++            if (rentedWriters == 0 && writer.IsExposed)
++            {
++                state.BufferWriter = PooledByteBufferWriter.CreateEmptyInstanceForCaching();
++                state.Writer = Utf8JsonWriter.CreateEmptyInstanceForCaching();
++            }
+         }
+ 
+         public static void ReturnWriter(Utf8JsonWriter writer)
+@@ -82,12 +93,17 @@ public static void ReturnWriter(Utf8JsonWriter writer)
+ 
+             int rentedWriters = --state.RentedWriters;
+             Debug.Assert((rentedWriters == 0) == ReferenceEquals(state.Writer, writer));
++
++            if (rentedWriters == 0 && writer.IsExposed)
++            {
++                state.Writer = Utf8JsonWriter.CreateEmptyInstanceForCaching();
++            }
+         }
+ 
+         private sealed class ThreadLocalState
+         {
+-            public readonly PooledByteBufferWriter BufferWriter;
+-            public readonly Utf8JsonWriter Writer;
++            public PooledByteBufferWriter BufferWriter;
++            public Utf8JsonWriter Writer;
+             public int RentedWriters;
+ 
+             public ThreadLocalState()
+diff --git a/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/Serialization/CustomConverterTests/CustomConverterTests.KeptWriter.cs b/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/Serialization/CustomConverterTests/CustomConverterTests.KeptWriter.cs
+new file mode 100644
+index 00000000000..d8e88ada5ad
+--- /dev/null
++++ b/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/Serialization/CustomConverterTests/CustomConverterTests.KeptWriter.cs
+@@ -0,0 +1,93 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.IO;
++using System.Text.Json.Nodes;
++using Xunit;
++
++namespace System.Text.Json.Serialization.Tests
++{
++    public static partial class CustomConverterTests
++    {
++        // A custom converter can keep the writer it's given. The serializer must not reuse that writer, or let it reach a
++        // buffer that goes back to a pool, or whoever keeps it writes into serializations that aren't theirs.
++
++        private sealed class KeptWriterBox { }
++
++        private sealed class KeepingConverter : JsonConverter<KeptWriterBox>
++        {
++            [ThreadStatic]
++            public static Utf8JsonWriter? Kept;
++
++            public override KeptWriterBox Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => throw new NotSupportedException();
++
++            public override void Write(Utf8JsonWriter writer, KeptWriterBox value, JsonSerializerOptions options)
++            {
++                Kept = writer;
++                writer.WriteNumberValue(1);
++            }
++        }
++
++        private sealed class KeptWriterRecord
++        {
++            public string Before { get; set; } = new string('b', 100);
++            public KeptWriterBox Box { get; set; } = new();
++            public string After { get; set; } = new string('a', 100_000);
++        }
++
++        public static TheoryData<string> KeptWriterSerializations => new() { "String", "Utf8Bytes", "Element", "Node", "Document", "Stream", "JsonNode" };
++
++        private static string SerializeKeepingWriter(string how, KeptWriterRecord value, JsonSerializerOptions options)
++        {
++            switch (how)
++            {
++                case "String": return JsonSerializer.Serialize(value, options);
++                case "Utf8Bytes": return Encoding.UTF8.GetString(JsonSerializer.SerializeToUtf8Bytes(value, options));
++                case "Element": return JsonSerializer.SerializeToElement(value, options).GetRawText();
++                case "Node": return JsonSerializer.SerializeToNode(value, options)!.ToJsonString();
++                case "Document":
++                    using (JsonDocument document = JsonSerializer.SerializeToDocument(value, options))
++                    {
++                        return document.RootElement.GetRawText();
++                    }
++                case "Stream":
++                    var stream = new MemoryStream();
++                    JsonSerializer.Serialize(stream, value, options);
++                    return Encoding.UTF8.GetString(stream.ToArray());
++                default:
++                    var typeInfo = (Metadata.JsonTypeInfo<KeptWriterRecord>)options.GetTypeInfo(typeof(KeptWriterRecord));
++                    return new JsonObject { ["value"] = 0, ["record"] = JsonValue.Create(value, typeInfo) }.ToJsonString(options);
++            }
++        }
++
++        [Theory]
++        [MemberData(nameof(KeptWriterSerializations))]
++        public static void KeptConverterWriter_IsNotTheWriterOfTheNextSerialization(string how)
++        {
++            var options = new JsonSerializerOptions { TypeInfoResolver = new Metadata.DefaultJsonTypeInfoResolver(), Converters = { new KeepingConverter() } };
++
++            SerializeKeepingWriter(how, new KeptWriterRecord(), options);
++            Utf8JsonWriter? first = KeepingConverter.Kept;
++            Assert.NotNull(first);
++
++            string json = SerializeKeepingWriter(how, new KeptWriterRecord(), options);
++            Assert.NotSame(first, KeepingConverter.Kept);
++            Assert.Contains("\"Box\":1", json);
++
++            // Neither serialization's buffer is reachable from the first writer any more
++            Assert.ThrowsAny<Exception>(() => first.WriteStringValue("late"));
++        }
++
++        [Fact]
++        public static void KeptConverterWriter_OutputIsComplete()
++        {
++            // The converter runs after the buffer has content and before it grows
++            var options = new JsonSerializerOptions { TypeInfoResolver = new Metadata.DefaultJsonTypeInfoResolver(), Converters = { new KeepingConverter() } };
++            var record = new KeptWriterRecord();
++
++            string json = JsonSerializer.Serialize(record, options);
++
++            Assert.Equal($"{{\"Before\":\"{record.Before}\",\"Box\":1,\"After\":\"{record.After}\"}}", json);
++        }
++    }
++}
+diff --git a/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/System.Text.Json.Tests.csproj b/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/System.Text.Json.Tests.csproj
+index 3796090e973..191cf484208 100644
+--- a/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/System.Text.Json.Tests.csproj
++++ b/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/System.Text.Json.Tests.csproj
+@@ -182,6 +182,7 @@
+     <Compile Include="Serialization\CustomConverterTests\CustomConverterTests.Interface.cs" />
+     <Compile Include="Serialization\CustomConverterTests\CustomConverterTests.InvalidCast.cs" />
+     <Compile Include="Serialization\CustomConverterTests\CustomConverterTests.KeyConverters.cs" />
++    <Compile Include="Serialization\CustomConverterTests\CustomConverterTests.KeptWriter.cs" />
+     <Compile Include="Serialization\CustomConverterTests\CustomConverterTests.List.cs" />
+     <Compile Include="Serialization\CustomConverterTests\CustomConverterTests.NullValueType.cs" />
+     <Compile Include="Serialization\CustomConverterTests\CustomConverterTests.NullableTypes.cs" />

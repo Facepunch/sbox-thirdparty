@@ -1,0 +1,619 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 17:58:54 +0000
+Subject: sbox: JIT: Don't let CSE pair a bounds check with a different load
+
+CSE finds candidates by their liberal value number. Liberal VNs assume
+that no other thread writes the heap between two loads, so two loads of
+the same field get the same liberal VN even when another thread can make
+them return different objects. For the loads themselves that is fine:
+replacing a reload by the value of an earlier load is one of the outcomes
+the race allows.
+
+It is not fine for a tree that reads a local holding the result of such a
+load. A local is a single read, and all of its uses must see the same
+object. Morph relies on that when it expands an array access: it puts the
+array in a local and uses that local for both the length in the bounds
+check and the element address. When the same field is read twice, e.g.
+
+    h.A[i + count] = h.A[i];
+
+the two accesses get two locals, and ARR_LENGTH(tmp1) and ARR_LENGTH(tmp2)
+have the same liberal VN. CSE could replace one with the other while the
+locals themselves stayed distinct (here because the store's load had a
+null-check exception the earlier load did not, so CSE could not merge the
+loads), and the store's bounds check then tested the length of the array
+the read used while the store went to the array its own load returned:
+
+    mov  r9, gword ptr [rcx+0x08]    ; store target, reloaded
+    mov  r11, r10                    ; read source, loaded before the loop
+    mov  ebx, dword ptr [r11+0x08]   ; length of the read source
+    ...
+    cmp  esi, ebx                    ; store index checked against it
+    mov  word ptr [r9+2*rbx+0x10], r11w
+
+With another thread swapping the field between a short and a long array
+this writes past the end of the short array, in verifiable code. The same
+substitution can pair a span's length with another load's array, an index
+with another load of the index, or a method table with another object.
+Assertion prop then trusts the substituted length (after CSE its
+conservative VN is the def's), so it can also remove a bounds check
+outright, as in
+
+    if (k < h.A.Length) { h.A[k] = x; h.A[k + 1] = x; }
+
+where both stores were checked against the length read by the condition.
+
+Conservative VNs are what tells loads apart, and the other phases that
+reason about bounds (assertion prop, range check, bounds check coalescing,
+copy prop) already use them. Add optReadsLoadedLocal, which says whether a
+tree reads a local whose liberal and conservative VNs differ (a value some
+other tree loaded from memory another thread can write), and make CSE key
+such a candidate on its conservative VN. It is then only merged with trees
+that read the same loads. Liberal keys stay for
+- trees whose loads all happen inside them (ARR_LENGTH(IND(x)), x.f + 1,
+  hoisted copies, ...): replacing one as a whole is a possible outcome of
+  the race;
+- loads of an object field, an array element or a static (non-invariant
+  IND/BLK whose address VN recognizes as such), whatever local the address
+  comes from (n.f, a[i] through an array local): the value is a racy read
+  of a location with a declared type, so replacing it by the value of the
+  same field or element of another load of the reference keeps the
+  program type and memory safe.
+Loads through other pointers are not exempt: e.g. trusted code reading a
+method table's flags through RuntimeHelpers.GetMethodTable(obj) learns
+something about obj, and must not be given another object's flags. Method
+table loads themselves are invariant loads and are keyed conservatively
+like ARR_LENGTH. Conservative and liberal keys are kept apart in the CSE
+hash table.
+
+The cost is CSEs between non-load expressions over two different loads of
+the same location, most visibly the length of an array field loaded twice,
+which now stays a second length load (and its bounds check stays).
+---
+ src/coreclr/jit/compiler.h                    |   2 +
+ src/coreclr/jit/optcse.cpp                    | 189 ++++++++++++++---
+ src/coreclr/jit/optcse.h                      |   3 +
+ .../RacyArrayLengthCse/RacyArrayLengthCse.cs  | 194 ++++++++++++++++++
+ .../RacyArrayLengthCse.csproj                 |  13 ++
+ 5 files changed, 371 insertions(+), 30 deletions(-)
+ create mode 100644 src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.cs
+ create mode 100644 src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.csproj
+
+diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
+index 5aed1e46e8b..7fcc6e9dd93 100644
+--- a/src/coreclr/jit/compiler.h
++++ b/src/coreclr/jit/compiler.h
+@@ -8039,6 +8039,8 @@ protected:
+ 
+     bool optIsCSEcandidate(GenTree* tree, bool isReturn = false);
+ 
++    bool optReadsLoadedLocal(GenTree* tree);
++
+     // lclNumIsTrueCSE returns true if the LclVar was introduced by the CSE phase of the compiler
+     //
+     bool lclNumIsTrueCSE(unsigned lclNum) const
+diff --git a/src/coreclr/jit/optcse.cpp b/src/coreclr/jit/optcse.cpp
+index 8250d119a4e..a6cf2d961d3 100644
+--- a/src/coreclr/jit/optcse.cpp
++++ b/src/coreclr/jit/optcse.cpp
+@@ -498,6 +498,119 @@ unsigned optCSEKeyToHashIndex(size_t key, size_t optCSEhashSize)
+     return hash % optCSEhashSize;
+ }
+ 
++//---------------------------------------------------------------------------
++// optReadsLoadedLocal: Check whether the value of a tree is computed from a
++//   local that holds the result of a load another thread may race with.
++//
++// Arguments:
++//    tree - The tree
++//
++// Returns:
++//    true if the tree reads such a local outside of a load of a field or an
++//    array element.
++//
++// Notes:
++//    Two loads of the same field get the same liberal VN even though another
++//    thread may store to the field between them. Treating them as the same
++//    value is fine as long as each load is replaced as a whole: that is a
++//    possible outcome of the race.
++//
++//    A local that holds the result of such a load is different. It is a single
++//    read, and every use of the local must see the same object. Morph relies on
++//    this when it expands an array access: it puts the array in a local and
++//    uses that local both for the length in the bounds check and for the
++//    element address. Code that checks a local and then accesses memory through
++//    it without a further check (Span<T>'s constructors, for example) relies on
++//    it too. Treating a tree that reads such a local, e.g. ARR_LENGTH(tmp2) or
++//    (uint)k < (uint)tmp2.Length, as equal to the same tree over a different
++//    load of the field (tmp1) because their liberal VNs match lets the check
++//    test one object while the access uses another.
++//
++//    The conservative VN of such a tree tells the loads apart, so optimizations
++//    that would replace or fold such a tree on the strength of another one must
++//    use conservative VNs for it. This returns false (liberal VNs are fine) for
++//    - trees whose liberal and conservative VNs agree;
++//    - trees whose loads all happen inside them (e.g. ARR_LENGTH(IND(x)), or
++//      a hoisted copy of it);
++//    - loads of an object field, an array element or a static (IND and BLK
++//      that are not invariant and whose address is a field or array element
++//      address), whatever local their address is computed from: the value is
++//      a racy read of a location with a declared type, and replacing it by
++//      the same field or element of another load of the reference keeps the
++//      program type and memory safe.
++//    Loads through other addresses are not exempt. A method table's flags read
++//    through RuntimeHelpers.GetMethodTable(obj), say, tell something about
++//    obj, just like its length or its method table (an invariant load) do,
++//    and must not come from another object.
++//
++bool Compiler::optReadsLoadedLocal(GenTree* tree)
++{
++    auto vnsAgree = [this](GenTree* node) {
++        ValueNumPair vnp = node->gtVNPair;
++        return vnp.BothDefined() &&
++               (vnStore->VNNormalValue(vnp.GetLiberal()) == vnStore->VNNormalValue(vnp.GetConservative()));
++    };
++
++    auto isTypedHeapLoad = [this](GenTree* node) {
++        if (!node->OperIs(GT_IND, GT_BLK) || ((node->gtFlags & GTF_IND_INVARIANT) != 0))
++        {
++            return false;
++        }
++
++        GenTree* const  addr     = node->AsIndir()->Addr();
++        GenTreeArrAddr* arrAddr  = nullptr;
++        GenTree*        baseAddr = nullptr;
++        FieldSeq*       fldSeq   = nullptr;
++        ssize_t         offset   = 0;
++        return addr->IsArrayAddr(&arrAddr) ||
++               (addr->TypeIs(TYP_I_IMPL, TYP_BYREF, TYP_REF) && addr->IsFieldAddr(this, &baseAddr, &fldSeq, &offset));
++    };
++
++    // A tree whose liberal and conservative VNs agree does not depend on anything another thread can change.
++    if (vnsAgree(tree) || isTypedHeapLoad(tree))
++    {
++        return false;
++    }
++
++    // Look for a local read below the tree, skipping typed heap loads and subtrees whose VNs agree. Give up (and
++    // be conservative) on unusually large trees.
++    const unsigned       budget  = 64;
++    unsigned             visited = 0;
++    ArrayStack<GenTree*> stack(getAllocator(CMK_Generic));
++    stack.Push(tree);
++
++    while (!stack.Empty())
++    {
++        GenTree* const node = stack.Pop();
++
++        if (++visited > budget)
++        {
++            return true;
++        }
++
++        if (node->OperIs(GT_LCL_VAR, GT_LCL_FLD))
++        {
++            if (!vnsAgree(node))
++            {
++                return true;
++            }
++            continue;
++        }
++
++        if ((node != tree) && (vnsAgree(node) || isTypedHeapLoad(node)))
++        {
++            continue;
++        }
++
++        node->VisitOperands([&stack](GenTree* op) {
++            stack.Push(op);
++            return GenTree::VisitResult::Continue;
++        });
++    }
++
++    return false;
++}
++
+ //---------------------------------------------------------------------------
+ // optValnumCSE_Index:
+ //               - Returns the CSE index to use for this tree,
+@@ -523,9 +636,15 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+     const bool enableSharedConstCSE = optSharedConstantCSEEnabled();
+     bool       isSharedConst        = false;
+ 
+-    // We use the liberal Value numbers when building the set of CSE
+-    ValueNum vnLib     = tree->GetVN(VNK_Liberal);
+-    ValueNum vnLibNorm = vnStore->VNNormalValue(vnLib);
++    // We use the liberal Value numbers when building the set of CSE, except for
++    // trees that read a local holding a racy load (see optReadsLoadedLocal).
++    // Replacing such a tree by the value of a tree over a different load would
++    // let some uses of the local see one object and others another, e.g. the
++    // length in a bounds check and the array in the access it guards.
++    const ValueNumKind vnKind            = optReadsLoadedLocal(tree) ? VNK_Conservative : VNK_Liberal;
++    const bool         isConservativeKey = (vnKind == VNK_Conservative);
++    ValueNum           vn                = tree->GetVN(vnKind);
++    ValueNum           vnNorm            = vnStore->VNNormalValue(vn);
+ 
+     // We use the normal value number because we want the CSE candidate to
+     // represent all expressions that produce the same normal value number.
+@@ -543,7 +662,7 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+     // set of exceptions for the CSE uses.
+     //
+ 
+-    // We assign either vnLib or vnLibNorm as the hash key
++    // We assign either vn or vnNorm as the hash key
+     //
+     // The only exception to using the normal value is for the GT_COMMA nodes.
+     // Here we check to see if we have a GT_COMMA with a different value number
+@@ -561,32 +680,33 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+     if (tree->OperIs(GT_COMMA) && !varTypeIsStruct(tree))
+     {
+         // op2 is the value produced by a GT_COMMA
+-        GenTree* op2      = tree->AsOp()->gtOp2;
+-        ValueNum vnOp2Lib = op2->GetVN(VNK_Liberal);
++        GenTree* op2   = tree->AsOp()->gtOp2;
++        ValueNum vnOp2 = op2->GetVN(vnKind);
+ 
+         // If the value number for op2 and tree are different, then some new
+         // exceptions were produced by op1. For that case we will NOT use the
+         // normal value. This allows us to CSE commas with an op1 that is
+         // an BOUNDS_CHECK.
+         //
+-        if (vnOp2Lib != vnLib)
++        if (vnOp2 != vn)
+         {
+-            key = vnLib; // include the exc set in the hash key
++            key = vn; // include the exc set in the hash key
+         }
+         else
+         {
+-            key = vnLibNorm;
++            key = vnNorm;
+         }
+ 
+         // If we didn't do the above we would have op1 as the CSE def
+         // and the parent comma as the CSE use (but with a different exc set)
+         // This would prevent us from making any CSE with the comma
+         //
+-        assert(vnLibNorm == vnStore->VNNormalValue(vnOp2Lib));
++        assert(vnNorm == vnStore->VNNormalValue(vnOp2));
+     }
+     else if (enableSharedConstCSE && tree->IsIntegralConst())
+     {
+-        assert(vnStore->IsVNConstant(vnLibNorm));
++        assert(vnStore->IsVNConstant(vnNorm));
++        assert(!isConservativeKey);
+ 
+         // We don't share small offset constants when they require a reloc
+         // Also, we don't share non-null const gc handles
+@@ -600,19 +720,19 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+             //
+             // This is the only case where the hash key is not a ValueNumber
+             //
+-            size_t constVal = vnStore->CoercedConstantValue<size_t>(vnLibNorm);
++            size_t constVal = vnStore->CoercedConstantValue<size_t>(vnNorm);
+             key             = Encode_Shared_Const_CSE_Value(constVal);
+             isSharedConst   = true;
+         }
+         else
+         {
+-            // Use the vnLibNorm value as the key
+-            key = vnLibNorm;
++            // Use the vnNorm value as the key
++            key = vnNorm;
+         }
+     }
+     else // Not a primitive GT_COMMA or a GT_CNS_INT
+     {
+-        key = vnLibNorm;
++        key = vnNorm;
+     }
+ 
+     // Make sure that the result of Is_Shared_Const_CSE(key) matches isSharedConst.
+@@ -631,7 +751,7 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+ 
+     for (hashDsc = optCSEhash[hval]; hashDsc; hashDsc = hashDsc->csdNextInBucket)
+     {
+-        if (hashDsc->csdHashKey != key)
++        if ((hashDsc->csdHashKey != key) || (hashDsc->csdIsConservativeKey != isConservativeKey))
+         {
+             continue;
+         }
+@@ -664,6 +784,7 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+             {
+                 GenTree* prevTree  = hashDsc->csdTreeList.tslTree;
+                 ValueNum prevVnLib = prevTree->GetVN(VNK_Liberal);
++                ValueNum vnLib     = tree->GetVN(VNK_Liberal);
+                 if (prevVnLib != vnLib)
+                 {
+                     ValueNum prevExceptionSet = vnStore->VNExceptionSet(prevVnLib);
+@@ -752,18 +873,19 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+             ++optCSEhashCount;
+             hashDsc = new (this, CMK_CSE) CSEdsc;
+ 
+-            hashDsc->csdHashKey        = key;
+-            hashDsc->csdConstDefValue  = 0;
+-            hashDsc->csdConstDefVN     = vnStore->VNForNull(); // uninit value
+-            hashDsc->csdIndex          = 0;
+-            hashDsc->csdIsSharedConst  = false;
+-            hashDsc->csdLiveAcrossCall = false;
+-            hashDsc->csdDefCount       = 0;
+-            hashDsc->csdUseCount       = 0;
+-            hashDsc->csdDefWtCnt       = 0;
+-            hashDsc->csdUseWtCnt       = 0;
+-            hashDsc->defExcSetPromise  = vnStore->VNForEmptyExcSet();
+-            hashDsc->defExcSetCurrent  = vnStore->VNForNull(); // uninit value
++            hashDsc->csdHashKey           = key;
++            hashDsc->csdConstDefValue     = 0;
++            hashDsc->csdConstDefVN        = vnStore->VNForNull(); // uninit value
++            hashDsc->csdIndex             = 0;
++            hashDsc->csdIsSharedConst     = false;
++            hashDsc->csdIsConservativeKey = isConservativeKey;
++            hashDsc->csdLiveAcrossCall    = false;
++            hashDsc->csdDefCount          = 0;
++            hashDsc->csdUseCount          = 0;
++            hashDsc->csdDefWtCnt          = 0;
++            hashDsc->csdUseWtCnt          = 0;
++            hashDsc->defExcSetPromise     = vnStore->VNForEmptyExcSet();
++            hashDsc->defExcSetCurrent     = vnStore->VNForNull(); // uninit value
+ 
+             hashDsc->csdTreeList.tslTree  = tree;
+             hashDsc->csdTreeList.tslStmt  = stmt;
+@@ -823,6 +945,10 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+             if (!Compiler::Is_Shared_Const_CSE(key))
+             {
+                 vnPrint((unsigned)key, 0);
++                if (isConservativeKey)
++                {
++                    printf(" (conservative)");
++                }
+             }
+             else
+             {
+@@ -4902,8 +5028,11 @@ void CSE_HeuristicCommon::PerformCSE(CSE_Candidate* successfulCandidate)
+         // Ignore this node if the gtCSEnum value has been cleared
+         if (IS_CSE_INDEX(lst->tslTree->gtCSEnum))
+         {
+-            // We used the liberal Value numbers when building the set of CSE
+-            ValueNum currVN = m_compiler->vnStore->VNLiberalNormalValue(lst->tslTree->gtVNPair);
++            // We used the liberal Value numbers when building the set of CSE, or the
++            // conservative ones for candidates keyed on them.
++            ValueNum currVN = dsc->csdIsConservativeKey
++                                  ? m_compiler->vnStore->VNConservativeNormalValue(lst->tslTree->gtVNPair)
++                                  : m_compiler->vnStore->VNLiberalNormalValue(lst->tslTree->gtVNPair);
+             assert(currVN != ValueNumStore::NoVN);
+             ssize_t curConstValue = isSharedConst ? m_compiler->vnStore->CoercedConstantValue<ssize_t>(currVN) : 0;
+ 
+diff --git a/src/coreclr/jit/optcse.h b/src/coreclr/jit/optcse.h
+index 4dd088afb78..c2e3d3f20ab 100644
+--- a/src/coreclr/jit/optcse.h
++++ b/src/coreclr/jit/optcse.h
+@@ -404,6 +404,9 @@ struct CSEdsc
+     // true if this CSE is a shared const
+     bool csdIsSharedConst;
+ 
++    // true if csdHashKey is a conservative VN (see optReadsLoadedLocal)
++    bool csdIsConservativeKey;
++
+     // true if this CSE is live across a call
+     bool csdLiveAcrossCall;
+ 
+diff --git a/src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.cs b/src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.cs
+new file mode 100644
+index 00000000000..146193814be
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.cs
+@@ -0,0 +1,194 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// A field holding an array is loaded more than once while another thread keeps replacing
++// the array. Each array access must be bounds checked against the length of the array it
++// accesses. CSE used to replace the length in one access's bounds check with the length
++// of a different load of the same field (the two have the same liberal value number), so
++// a store into a short array was checked against the length of a long one and wrote past
++// its end, into the canary allocated after it.
++
++namespace RacyArrayLengthCse;
++
++using System;
++using System.Runtime.CompilerServices;
++using System.Threading;
++using Xunit;
++
++public sealed class Holder
++{
++    public char[] A = new char[200];
++    public int Count = 40;
++}
++
++public sealed class GenericHolder<T>
++{
++    public T[] A = new T[200];
++    public int Count = 40;
++}
++
++public class RacyArrayLengthCse
++{
++    private static volatile bool s_stop;
++    private static volatile string s_failure;
++
++    // The shape StringBuilder.MakeRoom had: the store reloads the field and was checked
++    // against the length of the load the read used.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void ShiftDown(Holder h, int count)
++    {
++        if (h.Count == -1)
++            return;
++        if (h.A.Length - 32 >= count)
++        {
++            for (int i = 32; i > 0;)
++            {
++                --i;
++                h.A[i + count] = h.A[i];
++            }
++        }
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void CopyUp(Holder h, int count)
++    {
++        if (h.Count == -1)
++            return;
++        if (h.A.Length >= 80)
++        {
++            for (int i = 0; i < 32; i++)
++                h.A[i + count] = h.A[i];
++        }
++    }
++
++    // A check before an (unrolled) loop and stores that each reload the field.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void GuardThenStore(Holder h, int k)
++    {
++        if (h.Count == -1)
++            return;
++        if (k < h.A.Length)
++        {
++            for (int it = 0; it < 4; it++)
++                h.A[k + it] = 'W';
++        }
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void CopyDown(Holder h)
++    {
++        if (h.Count == -1)
++            return;
++        for (int i = h.A.Length; --i >= 0;)
++            h.A[i] = h.A[i];
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void GenericShiftDown<T>(GenericHolder<T> g, int count)
++    {
++        if (g.Count == -1)
++            return;
++        if (g.A.Length - 32 >= count)
++        {
++            for (int i = 32; i > 0;)
++            {
++                --i;
++                g.A[i + count] = g.A[i];
++            }
++        }
++    }
++
++    private static void Victim(Holder h, GenericHolder<long> g)
++    {
++        while (!s_stop)
++        {
++            try
++            {
++                for (int i = 0; i < 32; i++)
++                    h.A[i] = 'Z';
++                ShiftDown(h, 44);
++                CopyUp(h, 40);
++                GuardThenStore(h, 40);
++                CopyDown(h);
++                GenericShiftDown(g, 44);
++            }
++            catch (IndexOutOfRangeException)
++            {
++                // A store into the short array that is correctly checked against its length.
++            }
++        }
++    }
++
++    private static bool Intact<T>(T[] canary, T value)
++    {
++        if (canary.Length != 256)
++            return false;
++        foreach (T v in canary)
++        {
++            if (!v.Equals(value))
++                return false;
++        }
++        return true;
++    }
++
++    private static void Swapper(Holder h, GenericHolder<long> g)
++    {
++        while (!s_stop)
++        {
++            // A short array with a canary right after it, then a long array.
++            char[] small = new char[33];
++            char[] canary = new char[256];
++            Array.Fill(canary, 'C');
++            h.A = small;
++            h.A = new char[200];
++
++            long[] smallLong = new long[33];
++            long[] canaryLong = new long[256];
++            Array.Fill(canaryLong, 0x4343L);
++            g.A = smallLong;
++            g.A = new long[200];
++
++            if (!Intact(canary, 'C') || !Intact(canaryLong, 0x4343L))
++            {
++                s_failure = "a store went past the end of the short array into the canary after it";
++                s_stop = true;
++            }
++        }
++    }
++
++    [Fact]
++    public static int TestEntryPoint()
++    {
++        if (Environment.ProcessorCount < 2)
++        {
++            return 100;
++        }
++
++        var threads = new Thread[4];
++        for (int i = 0; i < threads.Length; i += 2)
++        {
++            var h = new Holder();
++            var g = new GenericHolder<long>();
++            threads[i] = new Thread(() => Victim(h, g));
++            threads[i + 1] = new Thread(() => Swapper(h, g));
++        }
++
++        foreach (Thread t in threads)
++            t.Start();
++
++        // Without the fix this fails within milliseconds.
++        Thread.Sleep(2000);
++        s_stop = true;
++
++        foreach (Thread t in threads)
++            t.Join();
++
++        if (s_failure != null)
++        {
++            Console.WriteLine(s_failure);
++            return 101;
++        }
++
++        return 100;
++    }
++}
+diff --git a/src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.csproj b/src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.csproj
+new file mode 100644
+index 00000000000..0f35c3ab58b
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.csproj
+@@ -0,0 +1,13 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <Optimize>True</Optimize>
++    <!-- Needed for CLRTestEnvironmentVariable -->
++    <RequiresProcessIsolation>true</RequiresProcessIsolation>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="$(MSBuildProjectName).cs" />
++
++    <!-- Optimize the racing methods on their first call -->
++    <CLRTestEnvironmentVariable Include="DOTNET_TieredCompilation" Value="0" />
++  </ItemGroup>
++</Project>

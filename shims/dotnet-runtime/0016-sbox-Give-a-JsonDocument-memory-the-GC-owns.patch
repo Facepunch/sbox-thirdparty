@@ -1,0 +1,982 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 17:37:03 +0000
+Subject: sbox: Give a JsonDocument memory the GC owns
+
+A JsonDocument kept its UTF-8 copy and its metadata database in arrays
+rented from ArrayPool<byte>.Shared and returned them in Dispose. Nothing
+orders a read of one of its elements against Dispose on another thread:
+the read checks for disposal first, so a read that started before the
+Dispose goes on through an array that the pool has handed to someone else,
+and returns what they wrote there. Untrusted code in-process controls the
+timing and the size class, and can read any bucket trusted code uses.
+
+A disposable document now holds only arrays the GC owns, like the
+documents behind JsonElement.Parse already did. The database is rented
+while parsing and copied to a fixed-size array when complete; the text of
+Parse(string), Parse(ReadOnlySequence) and TryParseValue/ParseValue is a
+plain array, Parse(Stream) and ParseAsync read into plain arrays, and
+SerializeToDocument copies the serializer's pooled output. Dispose drops
+the references and later reads still throw ObjectDisposedException; a
+read racing it finds the old arrays, or none.
+---
+ .../Json/Document/JsonDocument.MetadataDb.cs  |  90 ++---
+ .../Text/Json/Document/JsonDocument.Parse.cs  | 370 ++++++------------
+ .../System/Text/Json/Document/JsonDocument.cs |  37 +-
+ .../Text/Json/Document/JsonElement.Parse.cs   |   6 +-
+ .../JsonSerializer.Write.Document.cs          |  18 +-
+ .../JsonDocumentPoolTests.cs                  |  78 ++++
+ .../System.Text.Json.Tests.csproj             |   1 +
+ 7 files changed, 243 insertions(+), 357 deletions(-)
+ create mode 100644 src/libraries/System.Text.Json/tests/System.Text.Json.Tests/JsonDocumentPoolTests.cs
+
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.MetadataDb.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.MetadataDb.cs
+index 1a4ef8f52c7..839c7d43f2d 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.MetadataDb.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.MetadataDb.cs
+@@ -91,19 +91,17 @@ private struct MetadataDb : IDisposable
+             internal int Length { get; private set; }
+             private byte[] _data;
+ 
+-            private bool _convertToAlloc; // Convert the rented data to an alloc when complete.
+-            private bool _isLocked; // Is the array the correct fixed size.
+-            // _isLocked _convertToAlloc truth table:
+-            // false     false  Standard flow. Size is not known and renting used throughout lifetime.
+-            // true      false  Used by JsonElement.ParseValue() for primitives and JsonDocument.Clone(). Size is known and no renting.
+-            // false     true   Used by JsonElement.ParseValue() for arrays and objects. Renting used until size is known.
+-            // true      true   not valid
+-
+-            private MetadataDb(byte[] initialDb, bool isLocked, bool convertToAlloc)
++            // Is the array the correct fixed size, and owned by the GC.
++            // false  While parsing a value whose size isn't known: the array is rented, and CompleteAllocations
++            //        copies it to a fixed-size array the GC owns.
++            // true   Every complete database, and primitives and JsonDocument.Clone(), whose size is known up front.
++            // A document never holds a rented database: a read racing JsonDocument.Dispose may still use the array.
++            private bool _isLocked;
++
++            private MetadataDb(byte[] initialDb, bool isLocked)
+             {
+                 _data = initialDb;
+                 _isLocked = isLocked;
+-                _convertToAlloc = convertToAlloc;
+                 Length = 0;
+             }
+ 
+@@ -111,11 +109,10 @@ internal MetadataDb(byte[] completeDb)
+             {
+                 _data = completeDb;
+                 _isLocked = true;
+-                _convertToAlloc = false;
+                 Length = completeDb.Length;
+             }
+ 
+-            internal static MetadataDb CreateRented(int payloadLength, bool convertToAlloc)
++            internal static MetadataDb CreateRented(int payloadLength)
+             {
+                 // Assume that a token happens approximately every 12 bytes.
+                 // int estimatedTokens = payloadLength / 12
+@@ -136,7 +133,7 @@ internal static MetadataDb CreateRented(int payloadLength, bool convertToAlloc)
+                 }
+ 
+                 byte[] data = ArrayPool<byte>.Shared.Rent(initialSize);
+-                return new MetadataDb(data, isLocked: false, convertToAlloc);
++                return new MetadataDb(data, isLocked: false);
+             }
+ 
+             internal static MetadataDb CreateLocked(int payloadLength)
+@@ -145,7 +142,7 @@ internal static MetadataDb CreateLocked(int payloadLength)
+                 int size = payloadLength + DbRow.Size;
+ 
+                 byte[] data = new byte[size];
+-                return new MetadataDb(data, isLocked: true, convertToAlloc: false);
++                return new MetadataDb(data, isLocked: true);
+             }
+ 
+             public void Dispose()
+@@ -156,60 +153,35 @@ public void Dispose()
+                     return;
+                 }
+ 
+-                Debug.Assert(!_isLocked, "Dispose called on a locked database");
+-
+-                // The data in this rented buffer only conveys the positions and
+-                // lengths of tokens in a document, but no content; so it does not
+-                // need to be cleared.
+-                ArrayPool<byte>.Shared.Return(data);
+                 Length = 0;
++
++                // Only a database still being parsed is rented, and nothing else has seen it. A locked one
++                // is left to the GC.
++                if (!_isLocked)
++                {
++                    // The data in this rented buffer only conveys the positions and
++                    // lengths of tokens in a document, but no content; so it does not
++                    // need to be cleared.
++                    ArrayPool<byte>.Shared.Return(data);
++                }
+             }
+ 
+             /// <summary>
+-            /// If using array pools, trim excess if necessary.
+-            /// If not using array pools, release the temporary array pool and alloc.
++            /// Moves rented data to a fixed-size array the GC owns and returns the rented one.
+             /// </summary>
+             internal void CompleteAllocations()
+             {
+                 if (!_isLocked)
+                 {
+-                    if (_convertToAlloc)
+-                    {
+-                        Debug.Assert(_data is not null);
+-                        byte[] returnBuf = _data;
+-                        _data = _data.AsSpan(0, Length).ToArray();
+-                        _isLocked = true;
+-                        _convertToAlloc = false;
+-
+-                        // The data in this rented buffer only conveys the positions and
+-                        // lengths of tokens in a document, but no content; so it does not
+-                        // need to be cleared.
+-                        ArrayPool<byte>.Shared.Return(returnBuf);
+-                    }
+-                    else
+-                    {
+-                        // There's a chance that the size we have is the size we'd get for this
+-                        // amount of usage (particularly if Enlarge ever got called); and there's
+-                        // the small copy-cost associated with trimming anyways. "Is half-empty" is
+-                        // just a rough metric for "is trimming worth it?".
+-                        if (Length <= _data.Length / 2)
+-                        {
+-                            byte[] newRent = ArrayPool<byte>.Shared.Rent(Length);
+-                            byte[] returnBuf = newRent;
+-
+-                            if (newRent.Length < _data.Length)
+-                            {
+-                                Buffer.BlockCopy(_data, 0, newRent, 0, Length);
+-                                returnBuf = _data;
+-                                _data = newRent;
+-                            }
+-
+-                            // The data in this rented buffer only conveys the positions and
+-                            // lengths of tokens in a document, but no content; so it does not
+-                            // need to be cleared.
+-                            ArrayPool<byte>.Shared.Return(returnBuf);
+-                        }
+-                    }
++                    Debug.Assert(_data is not null);
++                    byte[] returnBuf = _data;
++                    _data = _data.AsSpan(0, Length).ToArray();
++                    _isLocked = true;
++
++                    // The data in this rented buffer only conveys the positions and
++                    // lengths of tokens in a document, but no content; so it does not
++                    // need to be cleared.
++                    ArrayPool<byte>.Shared.Return(returnBuf);
+                 }
+             }
+ 
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.Parse.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.Parse.cs
+index 71e356c2936..9dda63cc205 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.Parse.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.Parse.cs
+@@ -83,25 +83,13 @@ public static JsonDocument Parse(ReadOnlySequence<byte> utf8Json, JsonDocumentOp
+                 return Parse(utf8Json.First, readerOptions, allowDuplicateProperties: options.AllowDuplicateProperties);
+             }
+ 
+-            int length = checked((int)utf8Json.Length);
+-            byte[] utf8Bytes = ArrayPool<byte>.Shared.Rent(length);
++            byte[] utf8Bytes = new byte[checked((int)utf8Json.Length)];
++            utf8Json.CopyTo(utf8Bytes);
+ 
+-            try
+-            {
+-                utf8Json.CopyTo(utf8Bytes.AsSpan());
+-                return Parse(
+-                    utf8Bytes.AsMemory(0, length),
+-                    readerOptions,
+-                    utf8Bytes,
+-                    allowDuplicateProperties: options.AllowDuplicateProperties);
+-            }
+-            catch
+-            {
+-                // Holds document content, clear it before returning it.
+-                utf8Bytes.AsSpan(0, length).Clear();
+-                ArrayPool<byte>.Shared.Return(utf8Bytes);
+-                throw;
+-            }
++            return Parse(
++                utf8Bytes,
++                readerOptions,
++                allowDuplicateProperties: options.AllowDuplicateProperties);
+         }
+ 
+         /// <summary>
+@@ -124,31 +112,21 @@ public static JsonDocument Parse(Stream utf8Json, JsonDocumentOptions options =
+             ArgumentNullException.ThrowIfNull(utf8Json);
+ 
+             ArraySegment<byte> drained = ReadToEnd(utf8Json);
+-            Debug.Assert(drained.Array is not null);
+-            try
+-            {
+-                return Parse(
+-                    drained.AsMemory(),
+-                    options.GetReaderOptions(),
+-                    drained.Array,
+-                    allowDuplicateProperties: options.AllowDuplicateProperties);
+-            }
+-            catch
+-            {
+-                // Holds document content, clear it before returning it.
+-                drained.AsSpan().Clear();
+-                ArrayPool<byte>.Shared.Return(drained.Array);
+-                throw;
+-            }
++
++            return Parse(
++                drained.AsMemory(),
++                options.GetReaderOptions(),
++                allowDuplicateProperties: options.AllowDuplicateProperties);
+         }
+ 
+-        internal static JsonDocument ParseRented(PooledByteBufferWriter utf8Json, JsonDocumentOptions options = default)
++        /// <summary>
++        ///   Parses a copy of <paramref name="utf8Json"/> into a disposable JsonDocument.
++        /// </summary>
++        internal static JsonDocument ParseCopy(ReadOnlySpan<byte> utf8Json, JsonDocumentOptions options = default)
+         {
+             return Parse(
+-                utf8Json.WrittenMemory,
++                utf8Json.ToArray(),
+                 options.GetReaderOptions(),
+-                extraRentedArrayPoolBytes: null,
+-                extraPooledByteBufferWriter: utf8Json,
+                 allowDuplicateProperties: options.AllowDuplicateProperties);
+         }
+ 
+@@ -157,14 +135,7 @@ internal static JsonDocument ParseValue(Stream utf8Json, JsonDocumentOptions opt
+             Debug.Assert(utf8Json is not null);
+ 
+             ArraySegment<byte> drained = ReadToEnd(utf8Json);
+-            Debug.Assert(drained.Array is not null);
+-
+-            byte[] owned = new byte[drained.Count];
+-            Buffer.BlockCopy(drained.Array, 0, owned, 0, drained.Count);
+-
+-            // Holds document content, clear it before returning it.
+-            drained.AsSpan().Clear();
+-            ArrayPool<byte>.Shared.Return(drained.Array);
++            byte[] owned = drained.AsSpan().ToArray();
+ 
+             return ParseUnrented(
+                 owned.AsMemory(),
+@@ -221,22 +192,11 @@ private static async Task<JsonDocument> ParseAsyncCore(
+             CancellationToken cancellationToken = default)
+         {
+             ArraySegment<byte> drained = await ReadToEndAsync(utf8Json, cancellationToken).ConfigureAwait(false);
+-            Debug.Assert(drained.Array is not null);
+-            try
+-            {
+-                return Parse(
+-                    drained.AsMemory(),
+-                    options.GetReaderOptions(),
+-                    drained.Array,
+-                    allowDuplicateProperties: options.AllowDuplicateProperties);
+-            }
+-            catch
+-            {
+-                // Holds document content, clear it before returning it.
+-                drained.AsSpan().Clear();
+-                ArrayPool<byte>.Shared.Return(drained.Array);
+-                throw;
+-            }
++
++            return Parse(
++                drained.AsMemory(),
++                options.GetReaderOptions(),
++                allowDuplicateProperties: options.AllowDuplicateProperties);
+         }
+ 
+         internal static async Task<JsonDocument> ParseAsyncCoreUnrented(
+@@ -245,14 +205,7 @@ internal static async Task<JsonDocument> ParseAsyncCoreUnrented(
+             CancellationToken cancellationToken = default)
+         {
+             ArraySegment<byte> drained = await ReadToEndAsync(utf8Json, cancellationToken).ConfigureAwait(false);
+-            Debug.Assert(drained.Array is not null);
+-
+-            byte[] owned = new byte[drained.Count];
+-            Buffer.BlockCopy(drained.Array, 0, owned, 0, drained.Count);
+-
+-            // Holds document content, clear it before returning it.
+-            drained.AsSpan().Clear();
+-            ArrayPool<byte>.Shared.Return(drained.Array);
++            byte[] owned = drained.AsSpan().ToArray();
+ 
+             return ParseUnrented(
+                 owned.AsMemory(),
+@@ -283,26 +236,15 @@ public static JsonDocument Parse([StringSyntax(StringSyntaxAttribute.Json)] Read
+         {
+             ReadOnlySpan<char> jsonChars = json.Span;
+             int expectedByteCount = JsonReaderHelper.GetUtf8ByteCount(jsonChars);
+-            byte[] utf8Bytes = ArrayPool<byte>.Shared.Rent(expectedByteCount);
++            byte[] utf8Bytes = new byte[expectedByteCount];
+ 
+-            try
+-            {
+-                int actualByteCount = JsonReaderHelper.GetUtf8FromText(jsonChars, utf8Bytes);
+-                Debug.Assert(expectedByteCount == actualByteCount);
++            int actualByteCount = JsonReaderHelper.GetUtf8FromText(jsonChars, utf8Bytes);
++            Debug.Assert(expectedByteCount == actualByteCount);
+ 
+-                return Parse(
+-                    utf8Bytes.AsMemory(0, actualByteCount),
+-                    options.GetReaderOptions(),
+-                    utf8Bytes,
+-                    allowDuplicateProperties: options.AllowDuplicateProperties);
+-            }
+-            catch
+-            {
+-                // Holds document content, clear it before returning it.
+-                utf8Bytes.AsSpan(0, expectedByteCount).Clear();
+-                ArrayPool<byte>.Shared.Return(utf8Bytes);
+-                throw;
+-            }
++            return Parse(
++                utf8Bytes.AsMemory(0, actualByteCount),
++                options.GetReaderOptions(),
++                allowDuplicateProperties: options.AllowDuplicateProperties);
+         }
+ 
+         internal static JsonDocument ParseValue(ReadOnlySpan<char> json, JsonDocumentOptions options)
+@@ -393,7 +335,7 @@ public static JsonDocument Parse([StringSyntax(StringSyntaxAttribute.Json)] stri
+         /// </exception>
+         public static bool TryParseValue(ref Utf8JsonReader reader, [NotNullWhen(true)] out JsonDocument? document)
+         {
+-            return TryParseValue(ref reader, out document, shouldThrow: false, useArrayPools: true);
++            return TryParseValue(ref reader, out document, shouldThrow: false, isDisposable: true);
+         }
+ 
+         /// <summary>
+@@ -436,7 +378,7 @@ public static JsonDocument ParseValue(ref Utf8JsonReader reader) =>
+ 
+         internal static JsonDocument ParseValue(ref Utf8JsonReader reader, bool allowDuplicateProperties)
+         {
+-            bool ret = TryParseValue(ref reader, out JsonDocument? document, shouldThrow: true, useArrayPools: true, allowDuplicateProperties);
++            bool ret = TryParseValue(ref reader, out JsonDocument? document, shouldThrow: true, isDisposable: true, allowDuplicateProperties);
+ 
+             Debug.Assert(ret, "TryParseValue returned false with shouldThrow: true.");
+             Debug.Assert(document is not null, "null document returned with shouldThrow: true.");
+@@ -447,7 +389,7 @@ internal static bool TryParseValue(
+             ref Utf8JsonReader reader,
+             [NotNullWhen(true)] out JsonDocument? document,
+             bool shouldThrow,
+-            bool useArrayPools,
++            bool isDisposable,
+             bool allowDuplicateProperties = true)
+         {
+             JsonReaderState state = reader.CurrentState;
+@@ -535,7 +477,7 @@ internal static bool TryParseValue(
+                     case JsonTokenType.False:
+                     case JsonTokenType.True:
+                     case JsonTokenType.Null:
+-                        if (useArrayPools)
++                        if (isDisposable)
+                         {
+                             if (reader.HasValueSequence)
+                             {
+@@ -641,51 +583,21 @@ internal static bool TryParseValue(
+                 throw;
+             }
+ 
+-            int length = valueSpan.IsEmpty ? checked((int)valueSequence.Length) : valueSpan.Length;
+-            if (useArrayPools)
+-            {
+-                byte[] rented = ArrayPool<byte>.Shared.Rent(length);
+-                Span<byte> rentedSpan = rented.AsSpan(0, length);
+-
+-                try
+-                {
+-                    if (valueSpan.IsEmpty)
+-                    {
+-                        valueSequence.CopyTo(rentedSpan);
+-                    }
+-                    else
+-                    {
+-                        valueSpan.CopyTo(rentedSpan);
+-                    }
++            byte[] owned;
+ 
+-                    document = Parse(rented.AsMemory(0, length), state.Options, rented, allowDuplicateProperties: allowDuplicateProperties);
+-                }
+-                catch
+-                {
+-                    // This really shouldn't happen since the document was already checked
+-                    // for consistency by Skip.  But if data mutations happened just after
+-                    // the calls to Read then the copy may not be valid.
+-                    rentedSpan.Clear();
+-                    ArrayPool<byte>.Shared.Return(rented);
+-                    throw;
+-                }
++            if (valueSpan.IsEmpty)
++            {
++                owned = valueSequence.ToArray();
+             }
+             else
+             {
+-                byte[] owned;
+-
+-                if (valueSpan.IsEmpty)
+-                {
+-                    owned = valueSequence.ToArray();
+-                }
+-                else
+-                {
+-                    owned = valueSpan.ToArray();
+-                }
+-
+-                document = ParseUnrented(owned, state.Options, reader.TokenType, allowDuplicateProperties: allowDuplicateProperties);
++                owned = valueSpan.ToArray();
+             }
+ 
++            document = isDisposable
++                ? Parse(owned, state.Options, allowDuplicateProperties: allowDuplicateProperties)
++                : ParseUnrented(owned, state.Options, reader.TokenType, allowDuplicateProperties: allowDuplicateProperties);
++
+             return true;
+         }
+ 
+@@ -713,22 +625,21 @@ JsonDocument Create(byte[] utf8Json)
+             }
+         }
+ 
++        // utf8Json is the caller's memory or an array the GC owns, never a rented one (see _utf8Json)
+         private static JsonDocument Parse(
+             ReadOnlyMemory<byte> utf8Json,
+             JsonReaderOptions readerOptions,
+-            byte[]? extraRentedArrayPoolBytes = null,
+-            PooledByteBufferWriter? extraPooledByteBufferWriter = null,
+             bool allowDuplicateProperties = true)
+         {
+             ReadOnlySpan<byte> utf8JsonSpan = utf8Json.Span;
+-            var database = MetadataDb.CreateRented(utf8Json.Length, convertToAlloc: false);
++            var database = MetadataDb.CreateRented(utf8Json.Length);
+             var stack = new StackRowStack(JsonDocumentOptions.DefaultMaxDepth * StackRow.Size);
+             JsonDocument document;
+ 
+             try
+             {
+                 Parse(utf8JsonSpan, readerOptions, ref database, ref stack);
+-                document = new JsonDocument(utf8Json, database, extraRentedArrayPoolBytes, extraPooledByteBufferWriter, isDisposable: true);
++                document = new JsonDocument(utf8Json, database, isDisposable: true);
+ 
+                 if (!allowDuplicateProperties)
+                 {
+@@ -737,8 +648,6 @@ private static JsonDocument Parse(
+             }
+             catch
+             {
+-                // The caller returns any resources they rented, so all we need to do is dispose the database.
+-                // Specifically: don't dispose the document as that will result in double return of the rented array.
+                 database.Dispose();
+                 throw;
+             }
+@@ -772,7 +681,7 @@ private static JsonDocument ParseUnrented(
+             }
+             else
+             {
+-                database = MetadataDb.CreateRented(utf8Json.Length, convertToAlloc: true);
++                database = MetadataDb.CreateRented(utf8Json.Length);
+                 var stack = new StackRowStack(JsonDocumentOptions.DefaultMaxDepth * StackRow.Size);
+                 try
+                 {
+@@ -794,78 +703,61 @@ private static JsonDocument ParseUnrented(
+             return document;
+         }
+ 
++        // Reads into arrays the GC owns: the result becomes the document's text, and the stream is handed the array.
+         private static ArraySegment<byte> ReadToEnd(Stream stream)
+         {
+             int written = 0;
+-            byte[]? rented = null;
++            byte[] buffer;
+ 
+             ReadOnlySpan<byte> utf8Bom = JsonConstants.Utf8Bom;
+ 
+-            try
++            if (stream.CanSeek)
+             {
+-                if (stream.CanSeek)
+-                {
+-                    // Ask for 1 more than the length to avoid resizing later,
+-                    // which is unnecessary in the common case where the stream length doesn't change.
+-                    long expectedLength = Math.Max(utf8Bom.Length, stream.Length - stream.Position) + 1;
+-                    rented = ArrayPool<byte>.Shared.Rent(checked((int)expectedLength));
+-                }
+-                else
+-                {
+-                    rented = ArrayPool<byte>.Shared.Rent(UnseekableStreamInitialRentSize);
+-                }
+-
+-                int lastRead;
+-
+-                // Read up to 3 bytes to see if it's the UTF-8 BOM
+-                do
+-                {
+-                    // No need for checking for growth, the minimal rent sizes both guarantee it'll fit.
+-                    Debug.Assert(rented.Length >= utf8Bom.Length);
+-
+-                    lastRead = stream.Read(
+-                        rented,
+-                        written,
+-                        utf8Bom.Length - written);
++                // Ask for 1 more than the length to avoid resizing later,
++                // which is unnecessary in the common case where the stream length doesn't change.
++                long expectedLength = Math.Max(utf8Bom.Length, stream.Length - stream.Position) + 1;
++                buffer = new byte[checked((int)expectedLength)];
++            }
++            else
++            {
++                buffer = new byte[UnseekableStreamInitialRentSize];
++            }
+ 
+-                    written += lastRead;
+-                } while (lastRead > 0 && written < utf8Bom.Length);
++            int lastRead;
+ 
+-                // If we have 3 bytes, and they're the BOM, reset the write position to 0.
+-                if (written == utf8Bom.Length &&
+-                    utf8Bom.SequenceEqual(rented.AsSpan(0, utf8Bom.Length)))
+-                {
+-                    written = 0;
+-                }
++            // Read up to 3 bytes to see if it's the UTF-8 BOM
++            do
++            {
++                // No need for checking for growth, the minimal sizes both guarantee it'll fit.
++                Debug.Assert(buffer.Length >= utf8Bom.Length);
+ 
+-                do
+-                {
+-                    if (rented.Length == written)
+-                    {
+-                        byte[] toReturn = rented;
+-                        rented = ArrayPool<byte>.Shared.Rent(checked(toReturn.Length * 2));
+-                        Buffer.BlockCopy(toReturn, 0, rented, 0, toReturn.Length);
+-                        // Holds document content, clear it.
+-                        ArrayPool<byte>.Shared.Return(toReturn, clearArray: true);
+-                    }
++                lastRead = stream.Read(
++                    buffer,
++                    written,
++                    utf8Bom.Length - written);
+ 
+-                    lastRead = stream.Read(rented, written, rented.Length - written);
+-                    written += lastRead;
+-                } while (lastRead > 0);
++                written += lastRead;
++            } while (lastRead > 0 && written < utf8Bom.Length);
+ 
+-                return new ArraySegment<byte>(rented, 0, written);
++            // If we have 3 bytes, and they're the BOM, reset the write position to 0.
++            if (written == utf8Bom.Length &&
++                utf8Bom.SequenceEqual(buffer.AsSpan(0, utf8Bom.Length)))
++            {
++                written = 0;
+             }
+-            catch
++
++            do
+             {
+-                if (rented is not null)
++                if (buffer.Length == written)
+                 {
+-                    // Holds document content, clear it before returning it.
+-                    rented.AsSpan(0, written).Clear();
+-                    ArrayPool<byte>.Shared.Return(rented);
++                    Array.Resize(ref buffer, checked(buffer.Length * 2));
+                 }
+ 
+-                throw;
+-            }
++                lastRead = stream.Read(buffer, written, buffer.Length - written);
++                written += lastRead;
++            } while (lastRead > 0);
++
++            return new ArraySegment<byte>(buffer, 0, written);
+         }
+ 
+         private static async
+@@ -879,75 +771,57 @@ private static async
+             CancellationToken cancellationToken)
+         {
+             int written = 0;
+-            byte[]? rented = null;
++            byte[] buffer;
+ 
+-            try
++            // Save the length to a local to be reused across awaits.
++            int utf8BomLength = JsonConstants.Utf8Bom.Length;
++
++            if (stream.CanSeek)
++            {
++                // Ask for 1 more than the length to avoid resizing later,
++                // which is unnecessary in the common case where the stream length doesn't change.
++                long expectedLength = Math.Max(utf8BomLength, stream.Length - stream.Position) + 1;
++                buffer = new byte[checked((int)expectedLength)];
++            }
++            else
+             {
+-                // Save the length to a local to be reused across awaits.
+-                int utf8BomLength = JsonConstants.Utf8Bom.Length;
++                buffer = new byte[UnseekableStreamInitialRentSize];
++            }
+ 
+-                if (stream.CanSeek)
+-                {
+-                    // Ask for 1 more than the length to avoid resizing later,
+-                    // which is unnecessary in the common case where the stream length doesn't change.
+-                    long expectedLength = Math.Max(utf8BomLength, stream.Length - stream.Position) + 1;
+-                    rented = ArrayPool<byte>.Shared.Rent(checked((int)expectedLength));
+-                }
+-                else
+-                {
+-                    rented = ArrayPool<byte>.Shared.Rent(UnseekableStreamInitialRentSize);
+-                }
++            int lastRead;
+ 
+-                int lastRead;
++            // Read up to 3 bytes to see if it's the UTF-8 BOM
++            do
++            {
++                // No need for checking for growth, the minimal sizes both guarantee it'll fit.
++                Debug.Assert(buffer.Length >= JsonConstants.Utf8Bom.Length);
+ 
+-                // Read up to 3 bytes to see if it's the UTF-8 BOM
+-                do
+-                {
+-                    // No need for checking for growth, the minimal rent sizes both guarantee it'll fit.
+-                    Debug.Assert(rented.Length >= JsonConstants.Utf8Bom.Length);
++                lastRead = await stream.ReadAsync(buffer.AsMemory(written, utf8BomLength - written), cancellationToken).ConfigureAwait(false);
+ 
+-                    lastRead = await stream.ReadAsync(rented.AsMemory(written, utf8BomLength - written), cancellationToken).ConfigureAwait(false);
++                written += lastRead;
++            } while (lastRead > 0 && written < utf8BomLength);
+ 
+-                    written += lastRead;
+-                } while (lastRead > 0 && written < utf8BomLength);
++            // If we have 3 bytes, and they're the BOM, reset the write position to 0.
++            if (written == utf8BomLength &&
++                JsonConstants.Utf8Bom.SequenceEqual(buffer.AsSpan(0, utf8BomLength)))
++            {
++                written = 0;
++            }
+ 
+-                // If we have 3 bytes, and they're the BOM, reset the write position to 0.
+-                if (written == utf8BomLength &&
+-                    JsonConstants.Utf8Bom.SequenceEqual(rented.AsSpan(0, utf8BomLength)))
++            do
++            {
++                if (buffer.Length == written)
+                 {
+-                    written = 0;
++                    Array.Resize(ref buffer, checked(buffer.Length * 2));
+                 }
+ 
+-                do
+-                {
+-                    if (rented.Length == written)
+-                    {
+-                        byte[] toReturn = rented;
+-                        rented = ArrayPool<byte>.Shared.Rent(toReturn.Length * 2);
+-                        Buffer.BlockCopy(toReturn, 0, rented, 0, toReturn.Length);
+-                        // Holds document content, clear it.
+-                        ArrayPool<byte>.Shared.Return(toReturn, clearArray: true);
+-                    }
+-
+-                    lastRead = await stream.ReadAsync(rented.AsMemory(written), cancellationToken).ConfigureAwait(false);
++                lastRead = await stream.ReadAsync(buffer.AsMemory(written), cancellationToken).ConfigureAwait(false);
+ 
+-                    written += lastRead;
++                written += lastRead;
+ 
+-                } while (lastRead > 0);
++            } while (lastRead > 0);
+ 
+-                return new ArraySegment<byte>(rented, 0, written);
+-            }
+-            catch
+-            {
+-                if (rented is not null)
+-                {
+-                    // Holds document content, clear it before returning it.
+-                    rented.AsSpan(0, written).Clear();
+-                    ArrayPool<byte>.Shared.Return(rented);
+-                }
+-
+-                throw;
+-            }
++            return new ArraySegment<byte>(buffer, 0, written);
+         }
+     }
+ }
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.cs
+index 99f0bca5fdc..8b6f823147e 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.cs
+@@ -6,7 +6,6 @@
+ using System.Collections.Generic;
+ using System.Diagnostics;
+ using System.Diagnostics.CodeAnalysis;
+-using System.Threading;
+ 
+ namespace System.Text.Json
+ {
+@@ -21,12 +20,11 @@ namespace System.Text.Json
+     /// </remarks>
+     public sealed partial class JsonDocument : IDisposable
+     {
++        // A document's text and database are arrays the GC owns, never ones rented from a pool: nothing stops a read of an
++        // element on one thread from racing Dispose on another, and a rented array would by then belong to someone else.
+         private ReadOnlyMemory<byte> _utf8Json;
+         private MetadataDb _parsedData;
+ 
+-        private byte[]? _extraRentedArrayPoolBytes;
+-        private PooledByteBufferWriter? _extraPooledByteBufferWriter;
+-
+         internal bool IsDisposable { get; }
+ 
+         /// <summary>
+@@ -37,23 +35,12 @@ public sealed partial class JsonDocument : IDisposable
+         private JsonDocument(
+             ReadOnlyMemory<byte> utf8Json,
+             MetadataDb parsedData,
+-            byte[]? extraRentedArrayPoolBytes = null,
+-            PooledByteBufferWriter? extraPooledByteBufferWriter = null,
+             bool isDisposable = true)
+         {
+             Debug.Assert(!utf8Json.IsEmpty);
+ 
+-            // Both rented values better be null if we're not disposable.
+-            Debug.Assert(isDisposable ||
+-                (extraRentedArrayPoolBytes is null && extraPooledByteBufferWriter is null));
+-
+-            // Both rented values can't be specified.
+-            Debug.Assert(extraRentedArrayPoolBytes is null || extraPooledByteBufferWriter is null);
+-
+             _utf8Json = utf8Json;
+             _parsedData = parsedData;
+-            _extraRentedArrayPoolBytes = extraRentedArrayPoolBytes;
+-            _extraPooledByteBufferWriter = extraPooledByteBufferWriter;
+             IsDisposable = isDisposable;
+         }
+ 
+@@ -68,24 +55,6 @@ public void Dispose()
+ 
+             _parsedData.Dispose();
+             _utf8Json = ReadOnlyMemory<byte>.Empty;
+-
+-            if (_extraRentedArrayPoolBytes is not null)
+-            {
+-                byte[]? extraRentedBytes = Interlocked.Exchange<byte[]?>(ref _extraRentedArrayPoolBytes, null);
+-
+-                if (extraRentedBytes is not null)
+-                {
+-                    // When "extra rented bytes exist" it contains the document,
+-                    // and thus needs to be cleared before being returned.
+-                    extraRentedBytes.AsSpan(0, length).Clear();
+-                    ArrayPool<byte>.Shared.Return(extraRentedBytes);
+-                }
+-            }
+-            else if (_extraPooledByteBufferWriter is not null)
+-            {
+-                PooledByteBufferWriter? extraBufferWriter = Interlocked.Exchange<PooledByteBufferWriter?>(ref _extraPooledByteBufferWriter, null);
+-                extraBufferWriter?.Dispose();
+-            }
+         }
+ 
+         /// <summary>
+@@ -719,8 +688,6 @@ internal JsonElement CloneElement(int index)
+                 new JsonDocument(
+                     segmentCopy,
+                     newDb,
+-                    extraRentedArrayPoolBytes: null,
+-                    extraPooledByteBufferWriter: null,
+                     isDisposable: false);
+ 
+             return newDocument.RootElement;
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonElement.Parse.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonElement.Parse.cs
+index 9549eee20e2..a15d0bc931a 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonElement.Parse.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonElement.Parse.cs
+@@ -46,7 +46,7 @@ public readonly partial struct JsonElement
+         /// </exception>
+         public static JsonElement ParseValue(ref Utf8JsonReader reader)
+         {
+-            bool ret = JsonDocument.TryParseValue(ref reader, out JsonDocument? document, shouldThrow: true, useArrayPools: false);
++            bool ret = JsonDocument.TryParseValue(ref reader, out JsonDocument? document, shouldThrow: true, isDisposable: false);
+ 
+             Debug.Assert(ret, "TryParseValue returned false with shouldThrow: true.");
+             Debug.Assert(document is not null, "null document returned with shouldThrow: true.");
+@@ -59,7 +59,7 @@ internal static JsonElement ParseValue(ref Utf8JsonReader reader, bool allowDupl
+                 ref reader,
+                 out JsonDocument? document,
+                 shouldThrow: true,
+-                useArrayPools: false,
++                isDisposable: false,
+                 allowDuplicateProperties: allowDuplicateProperties);
+ 
+             Debug.Assert(ret, "TryParseValue returned false with shouldThrow: true.");
+@@ -158,7 +158,7 @@ public static JsonElement Parse([StringSyntax(StringSyntaxAttribute.Json)] strin
+         /// </exception>
+         public static bool TryParseValue(ref Utf8JsonReader reader, [NotNullWhen(true)] out JsonElement? element)
+         {
+-            bool ret = JsonDocument.TryParseValue(ref reader, out JsonDocument? document, shouldThrow: false, useArrayPools: false);
++            bool ret = JsonDocument.TryParseValue(ref reader, out JsonDocument? document, shouldThrow: false, isDisposable: false);
+             element = document?.RootElement;
+             return ret;
+         }
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonSerializer.Write.Document.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonSerializer.Write.Document.cs
+index 3f38451c949..5aecea25888 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonSerializer.Write.Document.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonSerializer.Write.Document.cs
+@@ -124,19 +124,16 @@ private static JsonDocument WriteDocument<TValue>(in TValue value, JsonTypeInfo<
+             Debug.Assert(jsonTypeInfo.IsConfigured);
+             JsonSerializerOptions options = jsonTypeInfo.Options;
+ 
+-            // For performance, share the same buffer across serialization and deserialization.
+-            // The PooledByteBufferWriter is cleared and returned when JsonDocument.Dispose() is called.
+-            PooledByteBufferWriter output = new(options.DefaultBufferSize);
+-            Utf8JsonWriter writer = Utf8JsonWriterCache.RentWriter(options, output);
++            Utf8JsonWriter writer = Utf8JsonWriterCache.RentWriterAndBuffer(options, out PooledByteBufferWriter output);
+ 
+             try
+             {
+                 jsonTypeInfo.Serialize(writer, value);
+-                return JsonDocument.ParseRented(output, options.GetDocumentOptions());
++                return JsonDocument.ParseCopy(output.WrittenSpan, options.GetDocumentOptions());
+             }
+             finally
+             {
+-                Utf8JsonWriterCache.ReturnWriter(writer);
++                Utf8JsonWriterCache.ReturnWriterAndBuffer(writer, output);
+             }
+         }
+ 
+@@ -145,19 +142,16 @@ private static JsonDocument WriteDocumentAsObject(object? value, JsonTypeInfo js
+             Debug.Assert(jsonTypeInfo.IsConfigured);
+             JsonSerializerOptions options = jsonTypeInfo.Options;
+ 
+-            // For performance, share the same buffer across serialization and deserialization.
+-            // The PooledByteBufferWriter is cleared and returned when JsonDocument.Dispose() is called.
+-            PooledByteBufferWriter output = new(options.DefaultBufferSize);
+-            Utf8JsonWriter writer = Utf8JsonWriterCache.RentWriter(options, output);
++            Utf8JsonWriter writer = Utf8JsonWriterCache.RentWriterAndBuffer(options, out PooledByteBufferWriter output);
+ 
+             try
+             {
+                 jsonTypeInfo.SerializeAsObject(writer, value);
+-                return JsonDocument.ParseRented(output, options.GetDocumentOptions());
++                return JsonDocument.ParseCopy(output.WrittenSpan, options.GetDocumentOptions());
+             }
+             finally
+             {
+-                Utf8JsonWriterCache.ReturnWriter(writer);
++                Utf8JsonWriterCache.ReturnWriterAndBuffer(writer, output);
+             }
+         }
+     }
+diff --git a/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/JsonDocumentPoolTests.cs b/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/JsonDocumentPoolTests.cs
+new file mode 100644
+index 00000000000..dcba8f4c24e
+--- /dev/null
++++ b/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/JsonDocumentPoolTests.cs
+@@ -0,0 +1,78 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.Buffers;
++using System.IO;
++using Xunit;
++
++namespace System.Text.Json.Tests
++{
++    public static class JsonDocumentPoolTests
++    {
++        // A read of a document can race its Dispose on another thread. If the document's memory came from a pool, that
++        // read sees what the array's next renter writes there; so a document owns its memory.
++
++        // 4090 bytes of UTF-8: the text would rent from the 4 KB bucket and the database from the 8 KB one
++        private static readonly string s_json = "\"" + new string('a', 4088) + "\"";
++
++        public static TheoryData<string> Parsers => new() { "String", "Stream", "StreamAsync", "ParseValue", "Deserialize" };
++
++        private static JsonDocument Parse(string how)
++        {
++            byte[] utf8 = Encoding.UTF8.GetBytes(s_json);
++            switch (how)
++            {
++                case "String": return JsonDocument.Parse(s_json);
++                case "Stream": return JsonDocument.Parse(new MemoryStream(utf8));
++                case "StreamAsync": return JsonDocument.ParseAsync(new MemoryStream(utf8)).GetAwaiter().GetResult();
++                case "ParseValue":
++                    var reader = new Utf8JsonReader(utf8);
++                    return JsonDocument.ParseValue(ref reader);
++                default: return JsonSerializer.Deserialize<JsonDocument>(s_json)!;
++            }
++        }
++
++#if NET
++        [Theory]
++        [MemberData(nameof(Parsers))]
++        public static void JsonDocument_HoldsNoArrayFromTheSharedPool(string how)
++        {
++            // ArrayPool<byte>.Shared gives a thread's next Rent of a size the array that thread returned last. A document
++            // that took its text from the shared pool takes that array, and the next Rent gives a different one. A Gen2 GC
++            // can empty the slot too, so only a document that takes the array every time fails.
++            for (int attempt = 0; attempt < 3; attempt++)
++            {
++                byte[] returned = ArrayPool<byte>.Shared.Rent(4096);
++                ArrayPool<byte>.Shared.Return(returned);
++
++                using JsonDocument document = Parse(how);
++
++                byte[] next = ArrayPool<byte>.Shared.Rent(4096);
++                ArrayPool<byte>.Shared.Return(next);
++
++                if (ReferenceEquals(returned, next))
++                {
++                    return;
++                }
++            }
++
++            Assert.Fail($"A JsonDocument from {how} holds an array from ArrayPool<byte>.Shared");
++        }
++#endif
++
++        [Theory]
++        [MemberData(nameof(Parsers))]
++        public static void JsonDocument_ReadAfterDispose_Throws(string how)
++        {
++            JsonDocument document = Parse(how);
++            JsonElement root = document.RootElement;
++            Assert.Equal(4088, root.GetString()!.Length);
++
++            document.Dispose();
++
++            Assert.Throws<ObjectDisposedException>(() => root.GetString());
++            Assert.Throws<ObjectDisposedException>(() => root.GetRawText());
++            document.Dispose();
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/System.Text.Json.Tests.csproj b/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/System.Text.Json.Tests.csproj
+index 61b3ca3d0a1..3796090e973 100644
+--- a/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/System.Text.Json.Tests.csproj
++++ b/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/System.Text.Json.Tests.csproj
+@@ -129,6 +129,7 @@
+     <Compile Include="JsonBase64TestData.cs" />
+     <Compile Include="JsonDateTimeTestData.cs" />
+     <Compile Include="JsonDocumentTests.cs" />
++    <Compile Include="JsonDocumentPoolTests.cs" />
+     <Compile Include="JsonElementCloneTests.cs" />
+     <Compile Include="JsonElementParseTests.cs" />
+     <Compile Include="JsonElementWriteTests.cs" />

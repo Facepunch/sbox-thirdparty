@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 17:29:20 +0000
+Subject: sbox: Answer for a method's generated body as its module
+
+CEEInfo::IsSandboxedScope answered trusted for every dynamic scope but
+an LCG method's, which includes transient IL: the body the VM generates
+for a method of a module that has no IL of its own (an async thunk, a
+P/Invoke, an UnsafeAccessor). That IL stands for the module's method, so
+it now answers as that module and sandbox redirects apply to what it
+names. IL stubs, DynamicMethodDescs that aren't LCG, stay trusted: they
+name only the method they wrap, a method their caller already resolved
+in its own scope, or methods the VM picks.
+---
+ src/coreclr/vm/jitinterface.cpp | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/src/coreclr/vm/jitinterface.cpp b/src/coreclr/vm/jitinterface.cpp
+index 65274a605db..cdab9df6448 100644
+--- a/src/coreclr/vm/jitinterface.cpp
++++ b/src/coreclr/vm/jitinterface.cpp
+@@ -829,9 +829,10 @@ static DECLSPEC_NORETURN void ThrowBadTokenException(CORINFO_RESOLVED_TOKEN * pR
+ // that holds it belongs to a marked context. The question is asked of the scope a token is resolved in,
+ // which is the module of the IL that holds the token: an inlinee's own module when it is inlined, the
+ // same module for every instantiation of a generic method, so neither inlining nor code sharing changes
+-// the answer. A dynamic method counts as the module it is attached to; IL stubs and the other IL the VM
+-// generates are trusted. ReadyToRun code is never used for a sandboxed module, so all of its code is
+-// compiled here.
++// the answer. A dynamic method counts as the module it is attached to, and IL the VM generates as the body
++// of a module's own method (transient IL: an async thunk's, a P/Invoke's) as that module. IL stubs, which
++// only name methods their caller already resolved or the VM picked, are trusted. ReadyToRun code is never
++// used for a sandboxed module, so all of its code is compiled here.
+ //
+ /* static */
+ bool CEEInfo::IsSandboxedScope(CORINFO_MODULE_HANDLE scope)
+@@ -841,7 +842,10 @@ bool CEEInfo::IsSandboxedScope(CORINFO_MODULE_HANDLE scope)
+     if (IsDynamicScope(scope))
+     {
+         MethodDesc* pDynamicMD = GetDynamicResolver(scope)->GetDynamicMethod();
+-        return pDynamicMD->IsLCGMethod() && AssemblyBinder::IsSandboxedModule(pDynamicMD->GetModule());
++        if (pDynamicMD->IsDynamicMethod() && !pDynamicMD->IsLCGMethod())
++            return false;
++
++        return AssemblyBinder::IsSandboxedModule(pDynamicMD->GetModule());
+     }
+ 
+     return AssemblyBinder::IsSandboxedModule(GetModule(scope));

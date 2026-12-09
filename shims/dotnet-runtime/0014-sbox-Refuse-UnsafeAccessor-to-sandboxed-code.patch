@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 17:29:50 +0000
+Subject: sbox: Refuse UnsafeAccessor to sandboxed code
+
+An UnsafeAccessor reaches the non-public members of any type, by a name
+and signature its own metadata chooses, through a body the VM generates
+without access checks. Declared in a generic class it also got sandboxed
+code the process-wide ArrayPool<T>.Shared past the sandbox redirect.
+
+Generating an accessor's body now throws NotSupportedException when the
+accessor belongs to a module of a sandboxed AssemblyLoadContext. Every
+way to run one (a call, ldftn, a delegate, reflection) and every attempt
+to inline one generates the body first; an inlining attempt that throws
+doesn't inline, so the call throws. UnsafeAccessorType only means
+something on an accessor and goes with it. Trusted modules keep both.
+---
+ src/coreclr/dlls/mscorrc/mscorrc.rc |  5 +++++
+ src/coreclr/dlls/mscorrc/resource.h |  3 +++
+ src/coreclr/vm/unsafeaccessors.cpp  | 10 ++++++++++
+ 3 files changed, 18 insertions(+)
+
+diff --git a/src/coreclr/dlls/mscorrc/mscorrc.rc b/src/coreclr/dlls/mscorrc/mscorrc.rc
+index 10d99fecd45..5a530d7079a 100644
+--- a/src/coreclr/dlls/mscorrc/mscorrc.rc
++++ b/src/coreclr/dlls/mscorrc/mscorrc.rc
+@@ -699,6 +699,11 @@ BEGIN
+     IDS_BINDING_CACHED_FAILURE_PREFIX          "[cached failure] %s"
+ END
+ 
++STRINGTABLE DISCARDABLE
++BEGIN
++    IDS_EE_SANDBOXED_UNSAFEACCESSOR            "Method '%1.%2' can't be used: code from a sandboxed AssemblyLoadContext can't use UnsafeAccessorAttribute."
++END
++
+ //
+ // Descriptions for FACILITY_URT hresults. None of these may be parameterized.
+ //
+diff --git a/src/coreclr/dlls/mscorrc/resource.h b/src/coreclr/dlls/mscorrc/resource.h
+index 4866a7d1bbd..3a24085a7ea 100644
+--- a/src/coreclr/dlls/mscorrc/resource.h
++++ b/src/coreclr/dlls/mscorrc/resource.h
+@@ -538,3 +538,6 @@
+ #define IDS_BINDING_CACHED_FAILURE_PREFIX           0x2658
+ 
+ #define IDS_CLASSLOAD_SANDBOXED_STREAM_OVERRIDE    0x2659
++
++// Sandboxed AssemblyLoadContexts
++#define IDS_EE_SANDBOXED_UNSAFEACCESSOR            0x26A0
+diff --git a/src/coreclr/vm/unsafeaccessors.cpp b/src/coreclr/vm/unsafeaccessors.cpp
+index 042fa4ebc1f..bb12dae6050 100644
+--- a/src/coreclr/vm/unsafeaccessors.cpp
++++ b/src/coreclr/vm/unsafeaccessors.cpp
+@@ -1041,6 +1041,16 @@ bool MethodDesc::TryGenerateUnsafeAccessor(DynamicResolver** resolver, COR_ILMET
+     if (hr != S_OK)
+         return false;
+ 
++    // An accessor reaches members its declaring code can't, by names its metadata chooses: code from a sandboxed
++    // AssemblyLoadContext can't have one. Every way to run or inline an accessor generates its body here first.
++    if (AssemblyBinder::IsSandboxedModule(GetModule()))
++    {
++        SString namespaceOrClassName;
++        SString methodName;
++        GetMethodInfoNoSig(namespaceOrClassName, methodName);
++        COMPlusThrow(kNotSupportedException, IDS_EE_SANDBOXED_UNSAFEACCESSOR, namespaceOrClassName.GetUnicode(), methodName.GetUnicode());
++    }
++
+     // UnsafeAccessor must be on a static method
+     if (!IsStatic())
+         ThrowHR(COR_E_BADIMAGEFORMAT, BFA_INVALID_UNSAFEACCESSOR);

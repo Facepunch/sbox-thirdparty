@@ -1,0 +1,405 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 18:15:30 +0000
+Subject: sbox: JIT: Don't let RBO fold a check on one load with a check on
+ another
+
+Redundant branch optimization relates relops by their liberal value
+numbers, on the grounds that the JIT's own bounds checks are not relops.
+But code that checks a local and then accesses memory through it without
+a further check relies on that check just as much: Span<T>'s constructors,
+AsSpan, and much of CoreLib once inlined, or any code using Unsafe after
+its own check. When the local holds a load of a field, the same check on
+another load of that field has the same liberal VN, and RBO folds the
+second check away:
+
+    char[] a = h.A;
+    if ((uint)k >= (uint)a.Length) return;
+    char[] b = h.A;                          // another thread may have
+    if ((uint)k >= (uint)b.Length) return;   // replaced h.A: folded away
+    ... Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(b), k) ...
+
+so the unchecked access reads or writes past the end of b. This is the
+same mistake the previous commit fixes in CSE: something derived from one
+load is used to justify an access through another.
+
+When either relop reads a local holding a racy load (optReadsLoadedLocal),
+relate the two through their conservative VNs instead, in all of RBO's
+relop matching: dominating-branch inference and jump threading
+(optRedundantBranch, optJumpThreadPhi), redundant dominating branches
+(optRedundantDominatingBranch) and relop forward substitution
+(optRedundantRelop). Relops over the same load, and relops whose loads all
+happen inside them, are still folded as before.
+---
+ src/coreclr/jit/compiler.h                    |   2 +-
+ src/coreclr/jit/redundantbranchopts.cpp       |  89 ++++++++-----
+ .../JitBlue/RacyRelopRbo/RacyRelopRbo.cs      | 122 ++++++++++++++++++
+ .../JitBlue/RacyRelopRbo/RacyRelopRbo.csproj  |  13 ++
+ 4 files changed, 190 insertions(+), 36 deletions(-)
+ create mode 100644 src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.cs
+ create mode 100644 src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.csproj
+
+diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
+index 7fcc6e9dd93..3c59248e684 100644
+--- a/src/coreclr/jit/compiler.h
++++ b/src/coreclr/jit/compiler.h
+@@ -8428,7 +8428,7 @@ public:
+     bool                  optRedundantDominatingBranch(BasicBlock* const block);
+     bool                  optRedundantBranch(BasicBlock* const block);
+     bool                  optJumpThreadDom(BasicBlock* const block, BasicBlock* const domBlock, bool domIsSameRelop);
+-    bool                  optJumpThreadPhi(BasicBlock* const block, GenTree* tree, ValueNum treeNormVN);
++    bool                  optJumpThreadPhi(BasicBlock* const block, GenTree* tree, ValueNum treeNormVN, ValueNumKind vnk);
+     JumpThreadCheckResult optJumpThreadCheck(BasicBlock* const block, BasicBlock* const domBlock);
+     bool optFindPhiUsesInBlockAndSuccessors(BasicBlock* block, GenTreeLclVar* phiDef, JumpThreadInfo& jti);
+     bool optCanRewritePhiUses(JumpThreadInfo& jti);
+diff --git a/src/coreclr/jit/redundantbranchopts.cpp b/src/coreclr/jit/redundantbranchopts.cpp
+index d0bf255aa5d..e552373762b 100644
+--- a/src/coreclr/jit/redundantbranchopts.cpp
++++ b/src/coreclr/jit/redundantbranchopts.cpp
+@@ -804,6 +804,10 @@ bool Compiler::optRedundantDominatingBranch(BasicBlock* const block)
+     // Not const: the relop simplification below may rewrite `tree` and refresh this VN.
+     ValueNum treeNormVN = vnStore->VNNormalValue(tree->GetVN(VNK_Liberal));
+ 
++    // If either relop reads a local holding a racy load, they may only be related
++    // through their conservative VNs (see optReadsLoadedLocal).
++    const bool treeReadsLoadedLocal = optReadsLoadedLocal(tree);
++
+     if (vnStore->IsVNConstant(treeNormVN))
+     {
+         return false;
+@@ -933,6 +937,23 @@ bool Compiler::optRedundantDominatingBranch(BasicBlock* const block)
+ 
+         BasicBlock* const sharedSuccessor = currentIsDomTrueSucc ? domFalseSucc : domTrueSucc;
+ 
++        Statement* const domStmt = domBlockProbe->lastStmt();
++        assert(domStmt != nullptr);
++
++        GenTree* const domJumpTree = domStmt->GetRootNode();
++        assert(domJumpTree->OperIs(GT_JTRUE));
++
++        GenTree* const domTree = domJumpTree->AsOp()->gtGetOp1();
++
++        if (!domTree->OperIsCompare())
++        {
++            break;
++        }
++
++        const ValueNumKind vnk =
++            (treeReadsLoadedLocal || optReadsLoadedLocal(domTree)) ? VNK_Conservative : VNK_Liberal;
++        const ValueNum treePathNormVN = vnStore->VNNormalValue(tree->GetVN(vnk));
++
+         // Find the VN for the path from block to the non-shared successor.
+         //
+         if (sharedSuccessor == blockFalseSucc)
+@@ -940,14 +961,14 @@ bool Compiler::optRedundantDominatingBranch(BasicBlock* const block)
+             // Shared successor is block's false successor, so unshared successor is block's true successor.
+             // Thus the path from block to the unshared successor corresponds to the relop being true.
+             //
+-            blockPathVN = treeNormVN;
++            blockPathVN = treePathNormVN;
+         }
+         else if (sharedSuccessor == blockTrueSucc)
+         {
+             // Shared successor is block's true successor, so unshared successor is block's false successor.
+             // Thus the path from block to the unshared successor corresponds to the relop being false.
+             //
+-            blockPathVN = vnStore->GetRelatedRelop(treeNormVN, ValueNumStore::VN_RELATION_KIND::VRK_Reverse);
++            blockPathVN = vnStore->GetRelatedRelop(treePathNormVN, ValueNumStore::VN_RELATION_KIND::VRK_Reverse);
+         }
+         else
+         {
+@@ -967,20 +988,7 @@ bool Compiler::optRedundantDominatingBranch(BasicBlock* const block)
+ 
+         // Find the VN for the path from domBlockProbe to block.
+         //
+-        Statement* const domStmt = domBlockProbe->lastStmt();
+-        assert(domStmt != nullptr);
+-
+-        GenTree* const domJumpTree = domStmt->GetRootNode();
+-        assert(domJumpTree->OperIs(GT_JTRUE));
+-
+-        GenTree* const domTree = domJumpTree->AsOp()->gtGetOp1();
+-
+-        if (!domTree->OperIsCompare())
+-        {
+-            break;
+-        }
+-
+-        const ValueNum domNormVN = vnStore->VNNormalValue(domTree->GetVN(VNK_Liberal));
++        const ValueNum domNormVN = vnStore->VNNormalValue(domTree->GetVN(vnk));
+ 
+         if (vnStore->IsVNConstant(domNormVN))
+         {
+@@ -1058,8 +1066,8 @@ bool Compiler::optRedundantDominatingBranch(BasicBlock* const block)
+                 // actual tree operands. Liberal VN may look through a materialized
+                 // predicate and expose a relop over different operands.
+                 //
+-                const ValueNum treeOp1VN = vnStore->VNNormalValue(tree->AsOp()->gtOp1->GetVN(VNK_Liberal));
+-                const ValueNum treeOp2VN = vnStore->VNNormalValue(tree->AsOp()->gtOp2->GetVN(VNK_Liberal));
++                const ValueNum treeOp1VN = vnStore->VNNormalValue(tree->AsOp()->gtOp1->GetVN(vnk));
++                const ValueNum treeOp2VN = vnStore->VNNormalValue(tree->AsOp()->gtOp2->GetVN(vnk));
+ 
+                 if ((pathApp.GetArg(0) != treeOp1VN) || (pathApp.GetArg(1) != treeOp2VN))
+                 {
+@@ -1209,10 +1217,17 @@ bool Compiler::optRedundantBranch(BasicBlock* const block)
+     unsigned       matchCount  = 0;
+     const unsigned matchLimit  = 4;
+ 
++    // If either relop reads a local holding a racy load, they may only be related
++    // through their conservative VNs (see optReadsLoadedLocal). Otherwise we can use
++    // liberal VNs, as the JIT's own bounds checks are not manifest as relops.
++    //
++    const bool   treeReadsLoadedLocal = optReadsLoadedLocal(tree);
++    ValueNumKind treeVnk              = treeReadsLoadedLocal ? VNK_Conservative : VNK_Liberal;
++
+     // Unpack the tree's VN
+     //
+     ValueNum treeNormVN;
+-    vnStore->VNUnpackExc(tree->GetVN(VNK_Liberal), &treeNormVN, &treeExcVN);
++    vnStore->VNUnpackExc(tree->GetVN(treeVnk), &treeNormVN, &treeExcVN);
+ 
+     // If the treeVN is a constant, we optimize directly.
+     //
+@@ -1270,12 +1285,12 @@ bool Compiler::optRedundantBranch(BasicBlock* const block)
+ 
+             if (domCmpTree->OperIsCompare())
+             {
+-                // We can use liberal VNs here, as bounds checks are not yet
+-                // manifest explicitly as relops.
+-                //
++                const ValueNumKind vnk =
++                    (treeReadsLoadedLocal || optReadsLoadedLocal(domCmpTree)) ? VNK_Conservative : VNK_Liberal;
++
+                 RelopImplicationInfo rii;
+-                rii.treeNormVN = treeNormVN;
+-                vnStore->VNUnpackExc(domCmpTree->GetVN(VNK_Liberal), &rii.domCmpNormVN, &domCmpExcVN);
++                vnStore->VNUnpackExc(tree->GetVN(vnk), &rii.treeNormVN, &treeExcVN);
++                vnStore->VNUnpackExc(domCmpTree->GetVN(vnk), &rii.domCmpNormVN, &domCmpExcVN);
+ 
+                 // See if knowing the value of domCmpNormVN implies knowing the value of treeNormVN.
+                 //
+@@ -1409,7 +1424,7 @@ bool Compiler::optRedundantBranch(BasicBlock* const block)
+         // We were unable to determine the relop value via dominance checks.
+         // See if we can jump thread via phi disambiguation.
+         //
+-        return optJumpThreadPhi(block, tree, treeNormVN);
++        return optJumpThreadPhi(block, tree, treeNormVN, treeVnk);
+     }
+ 
+     // Be conservative if there is an exception effect and we're in an EH region
+@@ -2266,12 +2281,13 @@ bool Compiler::optJumpThreadDom(BasicBlock* const block, BasicBlock* const domBl
+ // Arguments:
+ //   block - block with relop we're trying to optimize
+ //   tree - relop we're trying to optimize
+-//   treeNormVN - liberal normal VN from the relop
++//   treeNormVN - normal VN from the relop
++//   vnk - the kind of treeNormVN; phi args are looked at with the same kind
+ //
+ // Returns:
+ //   True if the branch was optimized.
+ //
+-bool Compiler::optJumpThreadPhi(BasicBlock* block, GenTree* tree, ValueNum treeNormVN)
++bool Compiler::optJumpThreadPhi(BasicBlock* block, GenTree* tree, ValueNum treeNormVN, ValueNumKind vnk)
+ {
+     // First see if block is eligible for threading.
+     //
+@@ -2403,7 +2419,7 @@ bool Compiler::optJumpThreadPhi(BasicBlock* block, GenTree* tree, ValueNum treeN
+ 
+                 if (phiArgNode->gtPredBB == predBlock)
+                 {
+-                    ValueNum phiArgVN = phiArgNode->GetVN(VNK_Liberal);
++                    ValueNum phiArgVN = phiArgNode->GetVN(vnk);
+ 
+                     // We sometimes see cases where phi args do not have VNs.
+                     // (VN works in RPO, so PHIs from back edges won't have VNs.
+@@ -2875,17 +2891,16 @@ bool Compiler::optRedundantRelop(BasicBlock* const block)
+ 
+     // If relop's value is known, bail.
+     //
+-    const ValueNum treeVN = vnStore->VNNormalValue(tree->GetVN(VNK_Liberal));
+-
+-    if (vnStore->IsVNConstant(treeVN))
++    if (vnStore->IsVNConstant(vnStore->VNNormalValue(tree->GetVN(VNK_Liberal))))
+     {
+         JITDUMP(" -- no, jump tree cond is constant\n");
+         return false;
+     }
+ 
+-    // Save off the jump tree's liberal exceptional VN.
++    // If either relop reads a local holding a racy load, they may only be related
++    // through their conservative VNs (see optReadsLoadedLocal).
+     //
+-    const ValueNum treeExcVN = vnStore->VNExceptionSet(tree->GetVN(VNK_Liberal));
++    const bool treeReadsLoadedLocal = optReadsLoadedLocal(tree);
+ 
+     JITDUMP("\noptRedundantRelop in " FMT_BB "; jump tree is\n", block->bbNum);
+     DISPTREE(jumpTree);
+@@ -3007,7 +3022,11 @@ bool Compiler::optRedundantRelop(BasicBlock* const block)
+         // If the normal liberal VN of RHS is the normal liberal VN of the current tree, or is "related",
+         // consider forward sub.
+         //
+-        const ValueNum                  domCmpVN        = vnStore->VNNormalValue(prevTreeValue->GetVN(VNK_Liberal));
++        const ValueNumKind vnk =
++            (treeReadsLoadedLocal || optReadsLoadedLocal(prevTreeValue)) ? VNK_Conservative : VNK_Liberal;
++        const ValueNum                  treeVN          = vnStore->VNNormalValue(tree->GetVN(vnk));
++        const ValueNum                  treeExcVN       = vnStore->VNExceptionSet(tree->GetVN(vnk));
++        const ValueNum                  domCmpVN        = vnStore->VNNormalValue(prevTreeValue->GetVN(vnk));
+         bool                            matched         = false;
+         ValueNumStore::VN_RELATION_KIND vnRelationMatch = ValueNumStore::VN_RELATION_KIND::VRK_Same;
+ 
+@@ -3034,7 +3053,7 @@ bool Compiler::optRedundantRelop(BasicBlock* const block)
+         //
+         if (treeExcVN != vnStore->VNForEmptyExcSet())
+         {
+-            const ValueNum prevTreeExcVN = vnStore->VNExceptionSet(prevTreeValue->GetVN(VNK_Liberal));
++            const ValueNum prevTreeExcVN = vnStore->VNExceptionSet(prevTreeValue->GetVN(vnk));
+ 
+             if (!vnStore->VNExcIsSubset(prevTreeExcVN, treeExcVN))
+             {
+diff --git a/src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.cs b/src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.cs
+new file mode 100644
+index 00000000000..5e1a76fda19
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.cs
+@@ -0,0 +1,122 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// Code that checks an array local and then accesses it without a further check
++// (the way Span<T>'s constructors and much of CoreLib do) must keep its check
++// even if an earlier check tested another load of the same field: another
++// thread may have replaced the array in between. Redundant branch optimization
++// used to fold the second check because both relops have the same liberal value
++// number, so the unchecked read went past the end of a short array.
++
++namespace RacyRelopRbo;
++
++using System;
++using System.Runtime.CompilerServices;
++using System.Runtime.InteropServices;
++using System.Threading;
++using Xunit;
++
++public sealed class Holder
++{
++    public char[] A = NewFilled(200, 'L');
++    public int Count = 40;
++
++    public static char[] NewFilled(int length, char value)
++    {
++        var a = new char[length];
++        Array.Fill(a, value);
++        return a;
++    }
++}
++
++public class RacyRelopRbo
++{
++    private static volatile bool s_stop;
++    private static volatile string s_failure;
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static int Reader(Holder h, int k)
++    {
++        if (h.Count == -1)
++            return 0;
++
++        char[] a = h.A;
++        if ((uint)k >= (uint)a.Length)
++            return 0;
++
++        int sum = a[0];
++        for (int it = 0; it < 4; it++)
++        {
++            char[] b = h.A;
++            if ((uint)k >= (uint)b.Length)
++                return sum;
++
++            sum += Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(b), k);
++        }
++        return sum;
++    }
++
++    private static void Victim(Holder h)
++    {
++        while (!s_stop)
++        {
++            int sum = Reader(h, 40);
++
++            // Every element of every array the swapper publishes is 'L'.
++            if ((sum % 'L') != 0)
++            {
++                s_failure = $"read outside the array: 0x{sum:X}";
++                s_stop = true;
++            }
++        }
++    }
++
++    private static void Swapper(Holder h)
++    {
++        char[] big = Holder.NewFilled(200, 'L');
++        while (!s_stop)
++        {
++            // A short array with a canary right after it, then the long array.
++            char[] small = Holder.NewFilled(33, 'L');
++            char[] canary = Holder.NewFilled(256, 'C');
++            h.A = small;
++            h.A = big;
++            GC.KeepAlive(canary);
++        }
++    }
++
++    [Fact]
++    public static int TestEntryPoint()
++    {
++        if (Environment.ProcessorCount < 2)
++        {
++            return 100;
++        }
++
++        var threads = new Thread[4];
++        for (int i = 0; i < threads.Length; i += 2)
++        {
++            var h = new Holder();
++            threads[i] = new Thread(() => Victim(h));
++            threads[i + 1] = new Thread(() => Swapper(h));
++        }
++
++        foreach (Thread t in threads)
++            t.Start();
++
++        // Without the fix this fails within milliseconds.
++        Thread.Sleep(2000);
++        s_stop = true;
++
++        foreach (Thread t in threads)
++            t.Join();
++
++        if (s_failure != null)
++        {
++            Console.WriteLine(s_failure);
++            return 101;
++        }
++
++        return 100;
++    }
++}
+diff --git a/src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.csproj b/src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.csproj
+new file mode 100644
+index 00000000000..22c71869503
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.csproj
+@@ -0,0 +1,13 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <Optimize>True</Optimize>
++    <!-- Needed for CLRTestEnvironmentVariable -->
++    <RequiresProcessIsolation>true</RequiresProcessIsolation>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="$(MSBuildProjectName).cs" />
++
++    <!-- Optimize the racing method on its first call -->
++    <CLRTestEnvironmentVariable Include="DOTNET_TieredCompilation" Value="0" />
++  </ItemGroup>
++</Project>

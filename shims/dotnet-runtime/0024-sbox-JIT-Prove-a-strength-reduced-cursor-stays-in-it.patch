@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 18:15:33 +0000
+Subject: sbox: JIT: Prove a strength-reduced cursor stays in its array
+ conservatively
+
+Strength reduction may replace array accesses in a loop with a byref
+cursor only if the cursor can't move past the end of the array, since a
+byref outside its object would mislead the GC. StaysWithinManagedObject
+proves that from the loop's bound with liberal VNs, so a bound that is the
+length of one load of a field (for (i = 0; i < h.A.Length; i++) a[i] ...,
+with a = h.A read before the loop) passes as the length of the array the
+cursor walks, although another thread may make the two different arrays.
+
+Use conservative VNs for the array length, the bound and the dominating
+compares the bound is checked against (EvaluateRelop gets the VN kind to
+use). Bounds that are the length of the same load, the common
+for (i = 0; i < a.Length; i++) shape, are still proven.
+---
+ src/coreclr/jit/inductionvariableopts.cpp | 21 +++++++++++++--------
+ src/coreclr/jit/scev.cpp                  | 11 ++++++-----
+ src/coreclr/jit/scev.h                    |  2 +-
+ 3 files changed, 20 insertions(+), 14 deletions(-)
+
+diff --git a/src/coreclr/jit/inductionvariableopts.cpp b/src/coreclr/jit/inductionvariableopts.cpp
+index cbc9751324e..590d3d70d49 100644
+--- a/src/coreclr/jit/inductionvariableopts.cpp
++++ b/src/coreclr/jit/inductionvariableopts.cpp
+@@ -2381,8 +2381,11 @@ bool StrengthReductionContext::StaysWithinManagedObject(ArrayStack<CursorInfo>*
+     }
+ 
+     // Now see if we have a bound that guarantees that we iterate fewer times
+-    // than the array/string's length.
+-    ValueNum arrLengthVN = m_compiler->vnStore->VNForFunc(TYP_INT, VNF_ARR_LENGTH, addRecStartBase.GetLiberal());
++    // than the array/string's length. Use conservative VNs: the bound must be
++    // the length of the array the add rec walks, not of another load of the
++    // field it came from.
++    ValueNum arrLengthVN =
++        m_compiler->vnStore->VNForFunc(TYP_INT, VNF_ARR_LENGTH, addRecStartBase.GetConservative());
+ 
+     for (Scev* const bound : m_backEdgeBounds.BottomUpOrder())
+     {
+@@ -2395,10 +2398,11 @@ bool StrengthReductionContext::StaysWithinManagedObject(ArrayStack<CursorInfo>*
+         // In some cases VN is powerful enough to evaluate bound <
+         // ARR_LENGTH(vn) directly.
+         ValueNumPair boundVN = m_scevContext.MaterializeVN(bound);
+-        if (boundVN.GetLiberal() != ValueNumStore::NoVN)
++        if (boundVN.GetConservative() != ValueNumStore::NoVN)
+         {
+-            ValueNum relop = m_compiler->vnStore->VNForFunc(TYP_INT, VNF_LT_UN, boundVN.GetLiberal(), arrLengthVN);
+-            if (m_scevContext.EvaluateRelop(relop) == RelopEvaluationResult::True)
++            ValueNum relop =
++                m_compiler->vnStore->VNForFunc(TYP_INT, VNF_LT_UN, boundVN.GetConservative(), arrLengthVN);
++            if (m_scevContext.EvaluateRelop(relop, VNK_Conservative) == RelopEvaluationResult::True)
+             {
+                 return true;
+             }
+@@ -2423,10 +2427,11 @@ bool StrengthReductionContext::StaysWithinManagedObject(ArrayStack<CursorInfo>*
+         // boundBase == ARR_LENGTH(vn) exactly, but it may also have a
+         // dominating subsuming compare before the loop due to loop cloning.
+         ValueNumPair boundBaseVN = m_scevContext.MaterializeVN(boundBase);
+-        if (boundBaseVN.GetLiberal() != ValueNumStore::NoVN)
++        if (boundBaseVN.GetConservative() != ValueNumStore::NoVN)
+         {
+-            ValueNum relop = m_compiler->vnStore->VNForFunc(TYP_INT, VNF_LE, boundBaseVN.GetLiberal(), arrLengthVN);
+-            if (m_scevContext.EvaluateRelop(relop) == RelopEvaluationResult::True)
++            ValueNum relop =
++                m_compiler->vnStore->VNForFunc(TYP_INT, VNF_LE, boundBaseVN.GetConservative(), arrLengthVN);
++            if (m_scevContext.EvaluateRelop(relop, VNK_Conservative) == RelopEvaluationResult::True)
+             {
+                 return true;
+             }
+diff --git a/src/coreclr/jit/scev.cpp b/src/coreclr/jit/scev.cpp
+index 4f81d66a4e5..46f54f8b682 100644
+--- a/src/coreclr/jit/scev.cpp
++++ b/src/coreclr/jit/scev.cpp
+@@ -1511,7 +1511,8 @@ static const char* RelopEvaluationResultString(RelopEvaluationResult result)
+ //   Try to evaluate a relop represented by a VN.
+ //
+ // Parameters:
+-//   vn - The VN representing the relop.
++//   vn  - The VN representing the relop.
++//   vnk - The kind of VN "vn" is; dominating relops are looked at with the same kind.
+ //
+ // Returns:
+ //   The result of the evaluation, or RelopEvaluationResult::Unknown if the
+@@ -1521,7 +1522,7 @@ static const char* RelopEvaluationResultString(RelopEvaluationResult result)
+ //   Utilizes RBO's reasoning to try to prove the direction of symbolic VNs.
+ //   This function will build dominators if necessary.
+ //
+-RelopEvaluationResult ScalarEvolutionContext::EvaluateRelop(ValueNum vn)
++RelopEvaluationResult ScalarEvolutionContext::EvaluateRelop(ValueNum vn, ValueNumKind vnk)
+ {
+     if (m_compiler->vnStore->IsVNConstant(vn))
+     {
+@@ -1556,12 +1557,12 @@ RelopEvaluationResult ScalarEvolutionContext::EvaluateRelop(ValueNum vn)
+             continue;
+         }
+ 
+-        // We can use liberal VNs here, as bounds checks are not yet
+-        // manifest explicitly as relops.
++        // Callers proving something about values another thread may change
++        // (e.g. that an array is long enough) ask for conservative VNs.
+         //
+         RelopImplicationInfo rii;
+         rii.treeNormVN   = vn;
+-        rii.domCmpNormVN = m_compiler->vnStore->VNLiberalNormalValue(domCmpTree->gtVNPair);
++        rii.domCmpNormVN = m_compiler->vnStore->VNNormalValue(domCmpTree->GetVN(vnk));
+ 
+         m_compiler->optRelopImpliesRelop(&rii);
+ 
+diff --git a/src/coreclr/jit/scev.h b/src/coreclr/jit/scev.h
+index 187fba9a0aa..9734655425a 100644
+--- a/src/coreclr/jit/scev.h
++++ b/src/coreclr/jit/scev.h
+@@ -255,7 +255,7 @@ public:
+     Scev* Simplify(Scev* scev, const SimplificationAssumptions& assumptions = NoAssumptions);
+ 
+     Scev*                 ComputeExitNotTakenCount(BasicBlock* exiting);
+-    RelopEvaluationResult EvaluateRelop(ValueNum relop);
++    RelopEvaluationResult EvaluateRelop(ValueNum relop, ValueNumKind vnk = VNK_Liberal);
+ 
+     GenTree*     Materialize(Scev* scev);
+     ValueNumPair MaterializeVN(Scev* scev);

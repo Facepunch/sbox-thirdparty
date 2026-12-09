@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 15:08:16 +0000
+Subject: sbox: Give sandboxed classes declared as deriving from Stream
+ SandboxedStream as their parent
+
+When the type loader builds a class from a sandboxed module whose parent is
+exactly Stream, it gives it SandboxedStream as its parent instead. The class's
+IL is compiled against Stream, and its overrides of Stream's members bind by
+name and signature to the most derived match in the parent's vtable, which is
+SandboxedStream's slot for that member. Stream's own slots hold the sealed
+methods of SandboxedStreamBridge, so everything that reaches the class through
+Stream (virtual calls from framework code, ReadyToRun or not, delegates,
+reflection, devirtualized calls, which resolve through the vtable) hands it
+only the bridge's own memory.
+
+- CreateTypeHandleForTypeDefThrowing makes the substitution, for every class
+  built from a type definition: generic definitions, their canonical
+  instantiations (other instantiations copy their parent), nested classes.
+- An explicit override (MethodImpl) of a Stream member on such a class binds
+  to SandboxedStream's slot as an implicit one does. C# emits these for
+  covariant returns. Without this they'd name the bridge's sealed method and
+  the class would fail to load.
+- The parent accessibility check at full load checks the parent the class
+  declared, Stream, not the internal class that replaced it.
+---
+ src/coreclr/vm/clsload.cpp            | 25 ++++++++++++++++++++++++
+ src/coreclr/vm/clsload.hpp            |  4 ++++
+ src/coreclr/vm/methodtable.cpp        | 11 ++++++++++-
+ src/coreclr/vm/methodtablebuilder.cpp | 28 +++++++++++++++++++++++++++
+ src/coreclr/vm/methodtablebuilder.h   |  4 ++++
+ 5 files changed, 71 insertions(+), 1 deletion(-)
+
+diff --git a/src/coreclr/vm/clsload.cpp b/src/coreclr/vm/clsload.cpp
+index 58b35055b4c..78da784bce2 100644
+--- a/src/coreclr/vm/clsload.cpp
++++ b/src/coreclr/vm/clsload.cpp
+@@ -2567,6 +2567,31 @@ ClassLoader::LoadApproxParentThrowing(
+     return pParentMethodTable;
+ } // ClassLoader::LoadApproxParentThrowing
+ 
++//---------------------------------------------------------------------------------------
++//
++// sbox: the parent a class from pModule declared as deriving from pParentMT gets.
++//
++// Framework code hands the Stream members it calls memory and streams that aren't the stream's: arrays it rents from
++// ArrayPool<byte>.Shared, internal and unfilled buffers, stack memory, its own streams. A sandboxed class declared as
++// deriving from Stream derives from SandboxedStream instead, whose sealed methods hold those slots and pass the
++// class's overrides memory of their own (see Stream.Sandboxed.cs in CoreLib). The class's IL is compiled against
++// Stream, and its overrides bind by name and signature to the most derived match, which is SandboxedStream's.
++//
++//static
++MethodTable *
++ClassLoader::GetSandboxedStreamParent(Module * pModule, MethodTable * pParentMT)
++{
++    STANDARD_VM_CONTRACT;
++
++    if (pParentMT == NULL || !pParentMT->GetModule()->IsSystem() || !AssemblyBinder::IsSandboxedModule(pModule))
++        return pParentMT;
++
++    if (pParentMT != CoreLibBinder::GetClass(CLASS__STREAM))
++        return pParentMT;
++
++    return CoreLibBinder::GetClass(CLASS__SANDBOXED_STREAM);
++}
++
+ // Perform a single phase of class loading
+ // It is the caller's responsibility to lock
+ /*static*/
+diff --git a/src/coreclr/vm/clsload.hpp b/src/coreclr/vm/clsload.hpp
+index 9f9113c26df..cac92efba0f 100644
+--- a/src/coreclr/vm/clsload.hpp
++++ b/src/coreclr/vm/clsload.hpp
+@@ -920,6 +920,10 @@ public:
+     // Notify profiler that a MethodTable is being unloaded
+     static void NotifyUnload(MethodTable* pMT, bool unloadStarted);
+ 
++    // sbox: the parent a type from pModule declared as deriving from pParentMT gets. For sandboxed code that's
++    // SandboxedStream in place of Stream (see Stream.Sandboxed.cs in CoreLib); otherwise pParentMT.
++    static MethodTable* GetSandboxedStreamParent(Module* pModule, MethodTable* pParentMT);
++
+ private:
+     // Phase CLASS_LOAD_EXACTPARENTS of class loading
+     // Load exact parents and interfaces and dependent structures (generics dictionary, vtable fixes)
+diff --git a/src/coreclr/vm/methodtable.cpp b/src/coreclr/vm/methodtable.cpp
+index e8c610b5fa6..02cb9267078 100644
+--- a/src/coreclr/vm/methodtable.cpp
++++ b/src/coreclr/vm/methodtable.cpp
+@@ -4639,10 +4639,19 @@ void MethodTable::DoFullyLoad(Generics::RecursionGraph * const pVisited,  const
+         {
+             if (!IsComObjectType()) //RCW's are special - they are manufactured by the runtime and derive from the non-public type System.__ComObject
+             {
++                // sbox: a sandboxed class declared as deriving from Stream derives from the internal SandboxedStream
++                // instead (ClassLoader::GetSandboxedStreamParent). What it declared, and has to be able to see, is Stream.
++                MethodTable * pDeclaredParentMT = pParentMT;
++                if (!IsTdPublic(pParentMT->GetClass()->GetAttrClass()) && pParentMT->GetModule()->IsSystem() && !GetModule()->IsSystem() &&
++                    pParentMT == CoreLibBinder::GetClassIfExist(CLASS__SANDBOXED_STREAM))
++                {
++                    pDeclaredParentMT = CoreLibBinder::GetClass(CLASS__STREAM);
++                }
++
+                 // A transparent type should not be allowed to derive from a critical type.
+                 // However since this has never been enforced before we have many classes that
+                 // violate this rule. Enforcing it now will be a breaking change.
+-                DoAccessibilityCheck(this, pParentMT, E_ACCESSDENIED);
++                DoAccessibilityCheck(this, pDeclaredParentMT, E_ACCESSDENIED);
+             }
+         }
+     }
+diff --git a/src/coreclr/vm/methodtablebuilder.cpp b/src/coreclr/vm/methodtablebuilder.cpp
+index f8e9ef66c54..d87e80ff6d1 100644
+--- a/src/coreclr/vm/methodtablebuilder.cpp
++++ b/src/coreclr/vm/methodtablebuilder.cpp
+@@ -6057,6 +6057,15 @@ MethodTableBuilder::ProcessMethodImpls()
+                             else
+                             {
+                                 GetHalfBakedClass()->SetHasVTableMethodImpl();
++
++                                // sbox: on a class that derives from SandboxedStream, an explicit override of a Stream
++                                // member binds where an implicit one does, to SandboxedStream's slot for it (C# emits
++                                // these for covariant returns). Stream's own slot for it holds a sealed method.
++                                if (pDeclMT == CoreLibBinder::GetClass(CLASS__STREAM) && DerivesFromSandboxedStream())
++                                {
++                                    pDeclMT = CoreLibBinder::GetClass(CLASS__SANDBOXED_STREAM);
++                                }
++
+                                 declMethod = FindDeclMethodOnClassInHierarchy(it, pDeclMT, declSig, asyncVariantOfDeclToFind);
+                             }
+ 
+@@ -6242,6 +6251,22 @@ MethodTableBuilder::bmtMethodHandle MethodTableBuilder::FindDeclMethodOnClassInH
+ 
+     return declMethod;
+ }
++
++//*******************************************************************************
++bool MethodTableBuilder::DerivesFromSandboxedStream()
++{
++    STANDARD_VM_CONTRACT;
++
++    // Only the type loader gives a class this ancestor, so it's the first ancestor from CoreLib when there is one
++    for (MethodTable * pMT = GetParentMethodTable(); pMT != NULL; pMT = pMT->GetParentMethodTable())
++    {
++        if (pMT->GetModule()->IsSystem())
++            return pMT == CoreLibBinder::GetClass(CLASS__SANDBOXED_STREAM);
++    }
++
++    return false;
++}
++
+ //*******************************************************************************
+ // InitMethodDesc takes a pointer to space that's already allocated for the
+ // particular type of MethodDesc, and initializes based on the other info.
+@@ -13076,6 +13101,9 @@ ClassLoader::CreateTypeHandleForTypeDefThrowing(
+         pParentMethodTable = LoadApproxParentThrowing(pModule, cl, &parentInst, &genericsInfo.typeContext);
+     }
+ 
++    // sbox: a sandboxed class declared as deriving from Stream derives from SandboxedStream
++    pParentMethodTable = GetSandboxedStreamParent(pModule, pParentMethodTable);
++
+     if (pParentMethodTable != NULL)
+     {
+         // Since methods on System.Array assume the layout of arrays, we can not allow
+diff --git a/src/coreclr/vm/methodtablebuilder.h b/src/coreclr/vm/methodtablebuilder.h
+index eba629739a0..d6b527f9d4e 100644
+--- a/src/coreclr/vm/methodtablebuilder.h
++++ b/src/coreclr/vm/methodtablebuilder.h
+@@ -2847,6 +2847,10 @@ private:
+     bmtMethodHandle
+     FindDeclMethodOnClassInHierarchy(const DeclaredMethodIterator& it, MethodTable * pDeclMT, MethodSignature &declSig, AsyncVariantLookup variantLookup);
+ 
++    // sbox: whether SandboxedStream is an ancestor (see ClassLoader::GetSandboxedStreamParent)
++    bool
++    DerivesFromSandboxedStream();
++
+     // --------------------------------------------------------------------------------------------
+     // Throws if an entry already exists that has been MethodImpl'd. Adds the interface slot and
+     // implementation method to the mapping used by virtual stub dispatch.

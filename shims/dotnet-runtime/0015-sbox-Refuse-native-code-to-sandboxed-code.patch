@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 17:29:50 +0000
+Subject: sbox: Refuse native code to sandboxed code
+
+Native code is outside any sandbox, and the marshalling stubs the VM
+generates from a signature resolve the types it names (a SafeHandle's
+constructor, a custom marshaler) without access checks. Code from a
+sandboxed AssemblyLoadContext now gets NotSupportedException for:
+
+- a P/Invoke of its own, when its target is bound
+  (PInvoke::ResolvePInvokeTarget), which a P/Invoke the JIT inlines
+  without a stub reaches too
+- any interop stub for a signature from its metadata: P/Invoke,
+  delegate and calli marshalling, reverse P/Invoke for its delegate
+  types and COM (CreateInteropILStub, before the stub cache, and
+  CreatePInvokeMethodIL)
+- an unmanaged calli in its IL: pInvokeMarshalingRequired says yes for
+  a sandboxed call site, so the JIT calls through a stub, which is
+  refused
+
+Struct marshalling stubs for its layout types stay: they name only the
+type's own fields. Trusted modules are unaffected.
+---
+ src/coreclr/dlls/mscorrc/mscorrc.rc |  1 +
+ src/coreclr/dlls/mscorrc/resource.h |  1 +
+ src/coreclr/vm/dllimport.cpp        | 28 ++++++++++++++++++++++++++++
+ src/coreclr/vm/jitinterface.cpp     |  7 ++++++-
+ 4 files changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/src/coreclr/dlls/mscorrc/mscorrc.rc b/src/coreclr/dlls/mscorrc/mscorrc.rc
+index 5a530d7079a..a99d0a2e061 100644
+--- a/src/coreclr/dlls/mscorrc/mscorrc.rc
++++ b/src/coreclr/dlls/mscorrc/mscorrc.rc
+@@ -702,6 +702,7 @@ END
+ STRINGTABLE DISCARDABLE
+ BEGIN
+     IDS_EE_SANDBOXED_UNSAFEACCESSOR            "Method '%1.%2' can't be used: code from a sandboxed AssemblyLoadContext can't use UnsafeAccessorAttribute."
++    IDS_EE_SANDBOXED_INTEROP                   "Code from a sandboxed AssemblyLoadContext can't call native code: P/Invoke, unmanaged function pointers and COM interop aren't available to it, nor marshalling for its signatures."
+ END
+ 
+ //
+diff --git a/src/coreclr/dlls/mscorrc/resource.h b/src/coreclr/dlls/mscorrc/resource.h
+index 3a24085a7ea..6d88eff1fac 100644
+--- a/src/coreclr/dlls/mscorrc/resource.h
++++ b/src/coreclr/dlls/mscorrc/resource.h
+@@ -541,3 +541,4 @@
+ 
+ // Sandboxed AssemblyLoadContexts
+ #define IDS_EE_SANDBOXED_UNSAFEACCESSOR            0x26A0
++#define IDS_EE_SANDBOXED_INTEROP                   0x26A1
+diff --git a/src/coreclr/vm/dllimport.cpp b/src/coreclr/vm/dllimport.cpp
+index 00b6ab89651..b0ea074c635 100644
+--- a/src/coreclr/vm/dllimport.cpp
++++ b/src/coreclr/vm/dllimport.cpp
+@@ -3708,6 +3708,27 @@ static MarshalInfo::MarshalType DoMarshalReturnValue(MetaSig&           msig,
+     return marshalType;
+ }
+ 
++//---------------------------------------------------------
++// Code from a sandboxed AssemblyLoadContext can't call native code. Nor does the runtime marshal for a signature
++// from its metadata: a stub resolves the types the signature names (a SafeHandle's constructor, a custom marshaler)
++// without access checks.
++//---------------------------------------------------------
++static void ThrowIfSandboxedInterop(Module* pModule)
++{
++    STANDARD_VM_CONTRACT;
++
++    if (AssemblyBinder::IsSandboxedModule(pModule))
++        COMPlusThrow(kNotSupportedException, IDS_EE_SANDBOXED_INTEROP);
++}
++
++static void ThrowIfSandboxedInterop(StubSigDesc* pSigDesc)
++{
++    STANDARD_VM_CONTRACT;
++
++    ThrowIfSandboxedInterop(pSigDesc->m_pModule);
++    ThrowIfSandboxedInterop(pSigDesc->m_pMetadataModule);
++}
++
+ //---------------------------------------------------------
+ // Creates a new stub for a PInvoke call. Return refcount is 1.
+ // Note that this function may now throw if it fails to create
+@@ -4736,6 +4757,7 @@ COR_ILMETHOD_DECODER* PInvoke::CreatePInvokeMethodIL(PInvokeMethodDesc* pMD, Dyn
+     PInvoke::InitializeSigInfoAndPopulatePInvokeMethodDesc(pMD, &sigInfo);
+ 
+     StubSigDesc sigDesc(pMD, sigInfo.GetSignature(), sigInfo.GetModule());
++    ThrowIfSandboxedInterop(&sigDesc);
+ 
+     DWORD       dwStubFlags = sigInfo.GetStubFlags();
+     int         iLCIDArg = 0;
+@@ -5216,6 +5238,9 @@ namespace
+         // They are handled separately.
+         _ASSERTE(!SF_IsStructMarshalStub(dwStubFlags));
+ 
++        // Before the cache: every interop stub for sandboxed metadata is refused, however it's reached
++        ThrowIfSandboxedInterop(pSigDesc);
++
+ #ifdef FEATURE_COMINTEROP
+         //
+         // Try to locate predefined IL stub either defined in user code or hardcoded in CLR
+@@ -5846,6 +5871,9 @@ void PInvoke::ResolvePInvokeTarget(PInvokeMethodDesc* pNMD)
+     }
+     CONTRACTL_END;
+ 
++    // Every P/Invoke binds its target here, including one the JIT inlines without a stub
++    ThrowIfSandboxedInterop(pNMD->GetModule());
++
+     PopulatePInvokeMethodDesc(pNMD);
+ 
+     if (pNMD->IsEarlyBound())
+diff --git a/src/coreclr/vm/jitinterface.cpp b/src/coreclr/vm/jitinterface.cpp
+index cdab9df6448..822fccbc584 100644
+--- a/src/coreclr/vm/jitinterface.cpp
++++ b/src/coreclr/vm/jitinterface.cpp
+@@ -10228,7 +10228,12 @@ bool CEEInfo::pInvokeMarshalingRequired(CORINFO_METHOD_HANDLE method, CORINFO_SI
+ 
+     JIT_TO_EE_TRANSITION();
+ 
+-    if (method == NULL)
++    if (method == NULL && IsSandboxedScope(callSiteSig->scope))
++    {
++        // An unmanaged calli in sandboxed IL goes through a stub, which refuses it (CreateInteropILStub)
++        result = TRUE;
++    }
++    else if (method == NULL)
+     {
+         // check the call site signature
+         SigTypeContext typeContext;

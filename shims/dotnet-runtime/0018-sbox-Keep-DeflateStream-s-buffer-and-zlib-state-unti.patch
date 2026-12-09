@@ -1,0 +1,613 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 17:51:46 +0000
+Subject: sbox: Keep DeflateStream's buffer and zlib state until its last
+ operation ends
+
+Dispose returned DeflateStream's buffer to ArrayPool<byte>.Shared and
+released zlib's state at once. Only asynchronous operations held the
+buffer back, so a synchronous Read on another thread went on filling the
+buffer from its base stream after the pool had handed it to other code.
+Two racing Disposes could return it twice.
+
+Every operation that uses the buffer, the inflater or the deflater now
+counts itself in, Dispose included. Dispose marks the stream disposed
+after it purges, no operation starts after that, and whichever of them
+finishes last releases zlib's state and returns the buffer, once.
+---
+ .../Compression/DeflateZLib/DeflateStream.cs  | 418 ++++++++++++------
+ 1 file changed, 289 insertions(+), 129 deletions(-)
+
+diff --git a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
+index 335a57b90fb..646b73058f4 100644
+--- a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
++++ b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
+@@ -24,6 +24,13 @@ public partial class DeflateStream : Stream
+         private volatile bool _activeAsyncOperation;
+         private volatile bool _decompressionFinished;
+ 
++        // The number of operations using _buffer, _inflater or _deflater, with DisposedFlag set once the stream is
++        // disposed. A synchronous call on another thread counts as much as an asynchronous one: whichever of Dispose
++        // and the operations finishes last releases them, so zlib's state and the pooled buffer stay with the stream
++        // until nothing can touch them.
++        private int _operations;
++        private const int DisposedFlag = int.MinValue;
++
+         internal DeflateStream(Stream stream, CompressionMode mode, long uncompressedSize) : this(stream, mode, leaveOpen: false, ZLibNative.Deflate_DefaultWindowBits, uncompressedSize)
+         {
+         }
+@@ -155,7 +162,81 @@ private void EnsureBufferInitialized()
+         {
+             if (_buffer == null)
+             {
+-                InitializeBuffer();
++                // Reads racing on another thread may get here too; the stream keeps one buffer
++                byte[] buffer = ArrayPool<byte>.Shared.Rent(DefaultBufferSize);
++                if (Interlocked.CompareExchange(ref _buffer, buffer, null) != null)
++                {
++                    ArrayPool<byte>.Shared.Return(buffer);
++                }
++            }
++
++            Debug.Assert(_buffer != null);
++        }
++
++        private void EnterOperation()
++        {
++            if (!TryEnterOperation())
++            {
++                ThrowObjectDisposed();
++            }
++        }
++
++        [DoesNotReturn]
++        private void ThrowObjectDisposed() => throw new ObjectDisposedException(GetType().FullName);
++
++        // A read the stream was disposed under fails once its base stream returns, as it did when Dispose let go of zlib at once
++        private void ThrowIfDisposedMeanwhile()
++        {
++            if (Volatile.Read(ref _operations) < 0)
++            {
++                ThrowObjectDisposed();
++            }
++        }
++
++        private bool TryEnterOperation()
++        {
++            int operations = Volatile.Read(ref _operations);
++            while (operations >= 0)
++            {
++                int seen = Interlocked.CompareExchange(ref _operations, operations + 1, operations);
++                if (seen == operations)
++                {
++                    return true;
++                }
++
++                operations = seen;
++            }
++
++            return false;
++        }
++
++        private void ExitOperation()
++        {
++            if (Interlocked.Decrement(ref _operations) == DisposedFlag)
++            {
++                ReleaseResources();
++            }
++        }
++
++        // Called once, by the last of Dispose and the operations it overlapped
++        private void ReleaseResources()
++        {
++            try
++            {
++                _deflater?.Dispose();
++                _inflater?.Dispose();
++            }
++            finally
++            {
++                _deflater = null;
++                _inflater = null;
++
++                byte[]? buffer = _buffer;
++                if (buffer != null)
++                {
++                    _buffer = null;
++                    ArrayPool<byte>.Shared.Return(buffer);
++                }
+             }
+         }
+ 
+@@ -211,7 +292,17 @@ public override void Flush()
+         {
+             EnsureNotDisposed();
+             if (_mode == CompressionMode.Compress)
+-                FlushBuffers();
++            {
++                EnterOperation();
++                try
++                {
++                    FlushBuffers();
++                }
++                finally
++                {
++                    ExitOperation();
++                }
++            }
+         }
+ 
+         public override Task FlushAsync(CancellationToken cancellationToken)
+@@ -222,39 +313,48 @@ public override Task FlushAsync(CancellationToken cancellationToken)
+             if (cancellationToken.IsCancellationRequested)
+                 return Task.FromCanceled(cancellationToken);
+ 
+-            return _mode != CompressionMode.Compress ?
+-                Task.CompletedTask :
+-                Core(cancellationToken);
++            if (_mode != CompressionMode.Compress)
++                return Task.CompletedTask;
++
++            EnterOperation();
++            return Core(cancellationToken);
+ 
+             async Task Core(CancellationToken cancellationToken)
+             {
+-                AsyncOperationStarting();
+                 try
+                 {
+-                    Debug.Assert(_deflater != null && _buffer != null);
++                    AsyncOperationStarting();
++                    try
++                    {
++                        Debug.Assert(_deflater != null && _buffer != null);
+ 
+-                    // Compress any bytes left:
+-                    await WriteDeflaterOutputAsync(cancellationToken).ConfigureAwait(false);
++                        // Compress any bytes left:
++                        await WriteDeflaterOutputAsync(cancellationToken).ConfigureAwait(false);
+ 
+-                    // Pull out any bytes left inside deflater:
+-                    bool flushSuccessful;
+-                    do
+-                    {
+-                        int compressedBytes;
+-                        flushSuccessful = _deflater.Flush(_buffer, out compressedBytes);
+-                        if (flushSuccessful)
++                        // Pull out any bytes left inside deflater:
++                        bool flushSuccessful;
++                        do
+                         {
+-                            await _stream.WriteAsync(new ReadOnlyMemory<byte>(_buffer, 0, compressedBytes), cancellationToken).ConfigureAwait(false);
+-                        }
+-                        Debug.Assert(flushSuccessful == (compressedBytes > 0));
+-                    } while (flushSuccessful);
++                            int compressedBytes;
++                            flushSuccessful = _deflater.Flush(_buffer, out compressedBytes);
++                            if (flushSuccessful)
++                            {
++                                await _stream.WriteAsync(new ReadOnlyMemory<byte>(_buffer, 0, compressedBytes), cancellationToken).ConfigureAwait(false);
++                            }
++                            Debug.Assert(flushSuccessful == (compressedBytes > 0));
++                        } while (flushSuccessful);
+ 
+-                    // Always flush on the underlying stream
+-                    await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
++                        // Always flush on the underlying stream
++                        await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
++                    }
++                    finally
++                    {
++                        AsyncOperationCompleting();
++                    }
+                 }
+                 finally
+                 {
+-                    AsyncOperationCompleting();
++                    ExitOperation();
+                 }
+             }
+         }
+@@ -277,8 +377,19 @@ public override int ReadByte()
+             // Try to read a single byte from zlib without allocating an array, pinning an array, etc.
+             // If zlib doesn't have any data, fall back to the base stream implementation, which will do that.
+             byte b;
+-            Debug.Assert(_inflater != null);
+-            return _inflater.Inflate(out b) ? b : base.ReadByte();
++            bool inflated;
++            EnterOperation();
++            try
++            {
++                Debug.Assert(_inflater != null);
++                inflated = _inflater.Inflate(out b);
++            }
++            finally
++            {
++                ExitOperation();
++            }
++
++            return inflated ? b : base.ReadByte();
+         }
+ 
+         public override int Read(byte[] buffer, int offset, int count)
+@@ -306,6 +417,19 @@ internal int ReadCore(Span<byte> buffer)
+         {
+             EnsureDecompressionMode();
+             EnsureNotDisposed();
++            EnterOperation();
++            try
++            {
++                return ReadCoreInOperation(buffer);
++            }
++            finally
++            {
++                ExitOperation();
++            }
++        }
++
++        private int ReadCoreInOperation(Span<byte> buffer)
++        {
+             EnsureBufferInitialized();
+             Debug.Assert(_inflater != null);
+ 
+@@ -325,6 +449,7 @@ internal int ReadCore(Span<byte> buffer)
+                 if (_inflater.NeedsInput())
+                 {
+                     int n = _stream.Read(_buffer, 0, _buffer.Length);
++                    ThrowIfDisposedMeanwhile();
+                     if (n <= 0)
+                     {
+                         // - Inflater didn't return any data although a non-empty output buffer was passed by the caller.
+@@ -451,79 +576,88 @@ internal ValueTask<int> ReadAsyncMemory(Memory<byte> buffer, CancellationToken c
+                 return ValueTask.FromCanceled<int>(cancellationToken);
+             }
+ 
+-            EnsureBufferInitialized();
+-            Debug.Assert(_inflater != null);
+-
++            EnterOperation();
+             return Core(buffer, cancellationToken);
+ 
+             async ValueTask<int> Core(Memory<byte> buffer, CancellationToken cancellationToken)
+             {
+-                AsyncOperationStarting();
+                 try
+                 {
+-                    int bytesRead;
+-                    while (true)
+-                    {
+-                        // Try to decompress any data from the inflater into the caller's buffer.
+-                        // If we're able to decompress any bytes, or if decompression is completed, we're done.
+-                        bytesRead = _inflater.Inflate(buffer.Span);
+-                        if (bytesRead != 0 || InflatorIsFinished)
+-                        {
+-                            break;
+-                        }
++                    EnsureBufferInitialized();
++                    Debug.Assert(_inflater != null);
+ 
+-                        // We were unable to decompress any data.  If the inflater needs additional input
+-                        // data to proceed, read some to populate it.
+-                        if (_inflater.NeedsInput())
++                    AsyncOperationStarting();
++                    try
++                    {
++                        int bytesRead;
++                        while (true)
+                         {
+-                            int n = await _stream.ReadAsync(new Memory<byte>(_buffer, 0, _buffer.Length), cancellationToken).ConfigureAwait(false);
+-                            if (n <= 0)
++                            // Try to decompress any data from the inflater into the caller's buffer.
++                            // If we're able to decompress any bytes, or if decompression is completed, we're done.
++                            bytesRead = _inflater.Inflate(buffer.Span);
++                            if (bytesRead != 0 || InflatorIsFinished)
+                             {
+-                                // - Inflater didn't return any data although a non-empty output buffer was passed by the caller.
+-                                // - More input is needed but there is no more input available.
+-                                // - Inflation is not finished yet.
+-                                // - Provided input wasn't completely empty
+-                                // In such case, we are dealing with a truncated input stream.
+-                                if (s_useStrictValidation && !_inflater.Finished() && _inflater.NonEmptyInput() && !buffer.IsEmpty)
+-                                {
+-                                    ThrowTruncatedInvalidData();
+-                                }
+                                 break;
+                             }
+-                            else if (n > _buffer.Length)
++
++                            // We were unable to decompress any data.  If the inflater needs additional input
++                            // data to proceed, read some to populate it.
++                            if (_inflater.NeedsInput())
+                             {
+-                                ThrowGenericInvalidData();
++                                int n = await _stream.ReadAsync(new Memory<byte>(_buffer, 0, _buffer.Length), cancellationToken).ConfigureAwait(false);
++                                ThrowIfDisposedMeanwhile();
++                                if (n <= 0)
++                                {
++                                    // - Inflater didn't return any data although a non-empty output buffer was passed by the caller.
++                                    // - More input is needed but there is no more input available.
++                                    // - Inflation is not finished yet.
++                                    // - Provided input wasn't completely empty
++                                    // In such case, we are dealing with a truncated input stream.
++                                    if (s_useStrictValidation && !_inflater.Finished() && _inflater.NonEmptyInput() && !buffer.IsEmpty)
++                                    {
++                                        ThrowTruncatedInvalidData();
++                                    }
++                                    break;
++                                }
++                                else if (n > _buffer.Length)
++                                {
++                                    ThrowGenericInvalidData();
++                                }
++                                else
++                                {
++                                    _inflater.SetInput(_buffer, 0, n);
++                                }
+                             }
+-                            else
++
++                            if (buffer.IsEmpty)
+                             {
+-                                _inflater.SetInput(_buffer, 0, n);
++                                // The caller provided a zero-byte buffer.  This is typically done in order to avoid allocating/renting
++                                // a buffer until data is known to be available.  We don't have perfect knowledge here, as _inflater.Inflate
++                                // will return 0 whether or not more data is required, and having input data doesn't necessarily mean it'll
++                                // decompress into at least one byte of output, but it's a reasonable approximation for the 99% case.  If it's
++                                // wrong, it just means that a caller using zero-byte reads as a way to delay getting a buffer to use for a
++                                // subsequent call may end up getting one earlier than otherwise preferred.
++                                break;
+                             }
+                         }
+ 
+-                        if (buffer.IsEmpty)
++                        // When decompression finishes, rewind the stream to the exact end of compressed data
++                        if (bytesRead == 0 && InflatorIsFinished && !_decompressionFinished && _stream.CanSeek)
+                         {
+-                            // The caller provided a zero-byte buffer.  This is typically done in order to avoid allocating/renting
+-                            // a buffer until data is known to be available.  We don't have perfect knowledge here, as _inflater.Inflate
+-                            // will return 0 whether or not more data is required, and having input data doesn't necessarily mean it'll
+-                            // decompress into at least one byte of output, but it's a reasonable approximation for the 99% case.  If it's
+-                            // wrong, it just means that a caller using zero-byte reads as a way to delay getting a buffer to use for a
+-                            // subsequent call may end up getting one earlier than otherwise preferred.
+-                            break;
++                            TryRewindStream(_stream);
++                            _decompressionFinished = true;
+                         }
+-                    }
+ 
+-                    // When decompression finishes, rewind the stream to the exact end of compressed data
+-                    if (bytesRead == 0 && InflatorIsFinished && !_decompressionFinished && _stream.CanSeek)
++                        return bytesRead;
++                    }
++                    finally
+                     {
+-                        TryRewindStream(_stream);
+-                        _decompressionFinished = true;
++                        AsyncOperationCompleting();
+                     }
+-
+-                    return bytesRead;
+                 }
+                 finally
+                 {
+-                    AsyncOperationCompleting();
++                    ExitOperation();
+                 }
+             }
+         }
+@@ -574,19 +708,27 @@ internal void WriteCore(ReadOnlySpan<byte> buffer)
+                 return;
+             }
+ 
+-            // Write compressed the bytes we already passed to the deflater:
+-            Debug.Assert(_deflater != null);
+-            WriteDeflaterOutput();
+-
+-            unsafe
++            EnterOperation();
++            try
+             {
+-                // Pass new bytes through deflater and write them too:
+-                fixed (byte* bufferPtr = &MemoryMarshal.GetReference(buffer))
++                // Write compressed the bytes we already passed to the deflater:
++                Debug.Assert(_deflater != null);
++                WriteDeflaterOutput();
++
++                unsafe
+                 {
+-                    _deflater.SetInput(bufferPtr, buffer.Length);
+-                    WriteDeflaterOutput();
++                    // Pass new bytes through deflater and write them too:
++                    fixed (byte* bufferPtr = &MemoryMarshal.GetReference(buffer))
++                    {
++                        _deflater.SetInput(bufferPtr, buffer.Length);
++                        WriteDeflaterOutput();
++                    }
+                 }
+             }
++            finally
++            {
++                ExitOperation();
++            }
+         }
+ 
+         private void WriteDeflaterOutput()
+@@ -709,9 +851,15 @@ private void TryRewindStream(Stream stream)
+ 
+         protected override void Dispose(bool disposing)
+         {
++            // Disposal is an operation too, so that a racing Dispose can't release what this one is purging through.
++            // Only the first one in gets to purge and to mark the stream disposed.
++            bool entered = TryEnterOperation();
+             try
+             {
+-                PurgeBuffers(disposing);
++                if (entered)
++                {
++                    PurgeBuffers(disposing);
++                }
+             }
+             finally
+             {
+@@ -731,24 +879,15 @@ protected override void Dispose(bool disposing)
+ 
+                     try
+                     {
+-                        _deflater?.Dispose();
+-                        _inflater?.Dispose();
++                        if (entered)
++                        {
++                            // No operation starts from here on, and the last one to finish releases zlib's state and the buffer
++                            Interlocked.Or(ref _operations, DisposedFlag);
++                            ExitOperation();
++                        }
+                     }
+                     finally
+                     {
+-                        _deflater = null;
+-                        _inflater = null;
+-
+-                        byte[]? buffer = _buffer;
+-                        if (buffer != null)
+-                        {
+-                            _buffer = null;
+-                            if (!_activeAsyncOperation)
+-                            {
+-                                ArrayPool<byte>.Shared.Return(buffer);
+-                            }
+-                        }
+-
+                         base.Dispose(disposing);
+                     }
+                 }
+@@ -764,9 +903,13 @@ public override ValueTask DisposeAsync()
+             async ValueTask Core()
+             {
+                 // Same logic as Dispose(true), except with async counterparts.
++                bool entered = TryEnterOperation();
+                 try
+                 {
+-                    await PurgeBuffersAsync().ConfigureAwait(false);
++                    if (entered)
++                    {
++                        await PurgeBuffersAsync().ConfigureAwait(false);
++                    }
+                 }
+                 finally
+                 {
+@@ -784,25 +927,10 @@ async ValueTask Core()
+                     }
+                     finally
+                     {
+-                        try
+-                        {
+-                            _deflater?.Dispose();
+-                            _inflater?.Dispose();
+-                        }
+-                        finally
++                        if (entered)
+                         {
+-                            _deflater = null;
+-                            _inflater = null;
+-
+-                            byte[]? buffer = _buffer;
+-                            if (buffer != null)
+-                            {
+-                                _buffer = null;
+-                                if (!_activeAsyncOperation)
+-                                {
+-                                    ArrayPool<byte>.Shared.Return(buffer);
+-                                }
+-                            }
++                            Interlocked.Or(ref _operations, DisposedFlag);
++                            ExitOperation();
+                         }
+                     }
+                 }
+@@ -845,27 +973,38 @@ internal ValueTask WriteAsyncMemory(ReadOnlyMemory<byte> buffer, CancellationTok
+             EnsureNoActiveAsyncOperation();
+             EnsureNotDisposed();
+ 
+-            return
+-                cancellationToken.IsCancellationRequested ? ValueTask.FromCanceled(cancellationToken) :
+-                buffer.IsEmpty ? default :
+-                Core(buffer, cancellationToken);
++            if (cancellationToken.IsCancellationRequested)
++                return ValueTask.FromCanceled(cancellationToken);
++
++            if (buffer.IsEmpty)
++                return default;
++
++            EnterOperation();
++            return Core(buffer, cancellationToken);
+ 
+             async ValueTask Core(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+             {
+-                AsyncOperationStarting();
+                 try
+                 {
+-                    await WriteDeflaterOutputAsync(cancellationToken).ConfigureAwait(false);
++                    AsyncOperationStarting();
++                    try
++                    {
++                        await WriteDeflaterOutputAsync(cancellationToken).ConfigureAwait(false);
+ 
+-                    // Pass new bytes through deflater
+-                    Debug.Assert(_deflater != null);
+-                    _deflater.SetInput(buffer);
++                        // Pass new bytes through deflater
++                        Debug.Assert(_deflater != null);
++                        _deflater.SetInput(buffer);
+ 
+-                    await WriteDeflaterOutputAsync(cancellationToken).ConfigureAwait(false);
++                        await WriteDeflaterOutputAsync(cancellationToken).ConfigureAwait(false);
++                    }
++                    finally
++                    {
++                        AsyncOperationCompleting();
++                    }
+                 }
+                 finally
+                 {
+-                    AsyncOperationCompleting();
++                    ExitOperation();
+                 }
+             }
+         }
+@@ -893,7 +1032,15 @@ public override void CopyTo(Stream destination, int bufferSize)
+             EnsureNotDisposed();
+             if (!CanRead) throw new NotSupportedException();
+ 
+-            new CopyToStream(this, destination, bufferSize).CopyFromSourceToDestination();
++            EnterOperation();
++            try
++            {
++                new CopyToStream(this, destination, bufferSize).CopyFromSourceToDestination();
++            }
++            finally
++            {
++                ExitOperation();
++            }
+         }
+ 
+         public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+@@ -939,6 +1086,19 @@ public CopyToStream(DeflateStream deflateStream, Stream destination, int bufferS
+             }
+ 
+             public async Task CopyFromSourceToDestinationAsync()
++            {
++                _deflateStream.EnterOperation();
++                try
++                {
++                    await CopyFromSourceToDestinationInOperationAsync().ConfigureAwait(false);
++                }
++                finally
++                {
++                    _deflateStream.ExitOperation();
++                }
++            }
++
++            private async Task CopyFromSourceToDestinationInOperationAsync()
+             {
+                 _deflateStream.AsyncOperationStarting();
+                 try

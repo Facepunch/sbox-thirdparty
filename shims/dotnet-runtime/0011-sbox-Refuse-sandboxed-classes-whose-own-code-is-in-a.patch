@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 16:05:23 +0000
+Subject: sbox: Refuse sandboxed classes whose own code is in a guarded Stream
+ slot
+
+Once a sandboxed class's vtable is final (after covariant-return slot
+propagation, at CLASS_LOAD_EXACTPARENTS), the type loader checks that none of
+the slots trusted callers hand memory or streams through holds sandboxed
+code, and fails the load otherwise:
+
+- Stream's slots for Read, Write, ReadAsync, WriteAsync, CopyTo, CopyToAsync,
+  BeginRead, EndRead, BeginWrite and EndWrite, with their async variants
+- SandboxedStreamBridge's own slots, for a class that derives from it
+- MemoryStream.WriteTo(Stream), for a class that derives from MemoryStream.
+  No other public Stream subclass in the shared framework adds a virtual
+  that takes memory or a stream.
+
+A class declared as deriving from Stream passes: SandboxedStreamBridge's
+sealed methods hold those slots. A class deriving from another Stream class
+(MemoryStream, GZipStream, ...) that overrides one of these members is
+refused, as sbox's compile-time check refuses it today. So is anything else
+that would put sandboxed code there despite the parent substitution. The
+TypeLoadException names the member: IDS_CLASSLOAD_SANDBOXED_STREAM_OVERRIDE.
+---
+ src/coreclr/dlls/mscorrc/mscorrc.rc |  1 +
+ src/coreclr/dlls/mscorrc/resource.h |  2 +
+ src/coreclr/vm/class.cpp            | 99 +++++++++++++++++++++++++++++
+ src/coreclr/vm/clsload.hpp          |  3 +
+ 4 files changed, 105 insertions(+)
+
+diff --git a/src/coreclr/dlls/mscorrc/mscorrc.rc b/src/coreclr/dlls/mscorrc/mscorrc.rc
+index a317ff81159..10d99fecd45 100644
+--- a/src/coreclr/dlls/mscorrc/mscorrc.rc
++++ b/src/coreclr/dlls/mscorrc/mscorrc.rc
+@@ -337,6 +337,7 @@ BEGIN
+ 
+     IDS_CLASSLOAD_BYREF_OR_BYREFLIKE_STATICFIELD    "A ByRef or ByRef-like type cannot be used as the type for a static field."
+     IDS_CLASSLOAD_BYREF_OR_BYREFLIKE_INSTANCEFIELD  "A ByRef or ByRef-like type cannot be used as the type for an instance field in a non-ByRef-like type."
++    IDS_CLASSLOAD_SANDBOXED_STREAM_OVERRIDE "Type '%1' from assembly '%2' overrides '%3', which sandboxed code cannot override: trusted code hands it memory or streams that aren't the stream's."
+ 
+     IDS_CLASSLOAD_RANK_TOOLARGE             "'%1' from assembly '%2' has too many dimensions."
+     IDS_CLASSLOAD_BAD_UNMANAGED_RVA         "Native method '%3' on type '%1' from assembly '%2' is not supported."
+diff --git a/src/coreclr/dlls/mscorrc/resource.h b/src/coreclr/dlls/mscorrc/resource.h
+index 42067318c97..4866a7d1bbd 100644
+--- a/src/coreclr/dlls/mscorrc/resource.h
++++ b/src/coreclr/dlls/mscorrc/resource.h
+@@ -536,3 +536,5 @@
+ #define IDS_BINDING_EXCEPTION_OPENING_FILE         0x2656
+ #define IDS_BINDING_FAILED_TO_INIT_ASSEMBLY        0x2657
+ #define IDS_BINDING_CACHED_FAILURE_PREFIX           0x2658
++
++#define IDS_CLASSLOAD_SANDBOXED_STREAM_OVERRIDE    0x2659
+diff --git a/src/coreclr/vm/class.cpp b/src/coreclr/vm/class.cpp
+index 281ea7e7c11..234f890dfad 100644
+--- a/src/coreclr/vm/class.cpp
++++ b/src/coreclr/vm/class.cpp
+@@ -1263,6 +1263,9 @@ void ClassLoader::LoadExactParents(MethodTable* pMT)
+         PropagateCovariantReturnMethodImplSlots(pMT);
+     }
+ 
++    // sbox: the vtable is final now
++    VerifySandboxedStreamSlots(pMT);
++
+ #ifdef FEATURE_METADATA_UPDATER
+     // Generics for EnC - create static FieldDescs.
+     // Instance FieldDescs don't need to be created here because they
+@@ -1523,6 +1526,102 @@ void ClassLoader::ValidateMethodsWithCovariantReturnTypes(MethodTable* pMT)
+     }
+ }
+ 
++//*******************************************************************************
++//
++// sbox: framework code hands the Stream members it calls memory and streams that aren't the stream's: arrays it rents
++// from ArrayPool<byte>.Shared, internal and unfilled buffers, stack memory, its own streams (see Stream.Sandboxed.cs in
++// CoreLib). The code in those slots must never be sandboxed code. A sandboxed class declared as deriving from Stream
++// gets SandboxedStream as its parent, whose sealed methods hold them (ClassLoader::GetSandboxedStreamParent); one
++// deriving from another Stream class (MemoryStream, GZipStream, ...) gets that class's methods in them, unless it
++// overrides them. This refuses a sandboxed class whose final vtable has sandboxed code in one of those slots, whichever
++// way it got there: an override of a Stream subclass's member, or anything that gets past the parent swap.
++//
++// The slots are Stream's for the members named below, with their async variants; SandboxedStreamBridge's own, which
++// only pass memory of its own; and MemoryStream.WriteTo(Stream). No other Stream subclass in the shared framework adds a
++// virtual that takes memory or a stream.
++//
++/*static*/
++void ClassLoader::VerifySandboxedStreamSlots(MethodTable* pMT)
++{
++    STANDARD_VM_CONTRACT;
++
++    if (pMT->IsInterface() || !AssemblyBinder::IsSandboxedModule(pMT->GetModule()))
++        return;
++
++    MethodTable * pStreamMT = CoreLibBinder::GetClass(CLASS__STREAM);
++
++    // Is it a Stream, and through which of the classes that add guarded slots?
++    MethodTable * pBridgeMT = NULL;
++    MethodTable * pMemoryStreamMT = NULL;
++    MethodTable * pParentMT = pMT->GetParentMethodTable();
++    for (; pParentMT != NULL && pParentMT != pStreamMT; pParentMT = pParentMT->GetParentMethodTable())
++    {
++        if (!pParentMT->GetModule()->IsSystem())
++            continue;
++
++        if (pParentMT == CoreLibBinder::GetClass(CLASS__SANDBOXED_STREAM_BRIDGE))
++            pBridgeMT = pParentMT;
++        else if (pParentMT == CoreLibBinder::GetClass(CLASS__MEMORY_STREAM))
++            pMemoryStreamMT = pParentMT;
++    }
++
++    if (pParentMT == NULL)
++        return;
++
++    static const LPCUTF8 s_streamMembers[] =
++    {
++        "Read", "Write", "ReadAsync", "WriteAsync", "CopyTo", "CopyToAsync",
++        "BeginRead", "EndRead", "BeginWrite", "EndWrite",
++    };
++
++    WORD numStreamVirtuals = pStreamMT->GetNumVirtuals();
++    for (WORD slot = 0; slot < pMT->GetNumVirtuals(); slot++)
++    {
++        // The trusted member the slot belongs to, if it's guarded
++        MethodDesc * pGuardedMD = NULL;
++        if (slot < numStreamVirtuals)
++        {
++            MethodDesc * pStreamMD = pStreamMT->GetMethodDescForSlot(slot);
++            if (pStreamMD->GetMethodTable() == pStreamMT)
++            {
++                LPCUTF8 name = pStreamMD->GetName();
++                for (LPCUTF8 member : s_streamMembers)
++                {
++                    if (strcmp(name, member) == 0)
++                    {
++                        pGuardedMD = pStreamMD;
++                        break;
++                    }
++                }
++            }
++        }
++        else if (pBridgeMT != NULL)
++        {
++            if (slot < pBridgeMT->GetNumVirtuals())
++                pGuardedMD = pBridgeMT->GetMethodDescForSlot(slot);
++        }
++        else if (pMemoryStreamMT != NULL && slot < pMemoryStreamMT->GetNumVirtuals())
++        {
++            MethodDesc * pMemoryStreamMD = pMemoryStreamMT->GetMethodDescForSlot(slot);
++            if (strcmp(pMemoryStreamMD->GetName(), "WriteTo") == 0)
++                pGuardedMD = pMemoryStreamMD;
++        }
++
++        if (pGuardedMD == NULL)
++            continue;
++
++        MethodDesc * pMD = pMT->GetMethodDescForSlot(slot);
++        if (AssemblyBinder::IsSandboxedModule(pMD->GetModule()))
++        {
++            StackSString member;
++            TypeString::AppendType(member, TypeHandle(pGuardedMD->GetMethodTable()));
++            member.Append(W("."));
++            member.AppendUTF8(pGuardedMD->GetName());
++            pMT->GetAssembly()->ThrowTypeLoadException(pMT->GetMDImport(), pMT->GetCl(), member.GetUTF8(), IDS_CLASSLOAD_SANDBOXED_STREAM_OVERRIDE);
++        }
++    }
++}
++
+ /*static*/
+ void ClassLoader::PropagateCovariantReturnMethodImplSlots(MethodTable* pMT)
+ {
+diff --git a/src/coreclr/vm/clsload.hpp b/src/coreclr/vm/clsload.hpp
+index cac92efba0f..dfe6ed834bb 100644
+--- a/src/coreclr/vm/clsload.hpp
++++ b/src/coreclr/vm/clsload.hpp
+@@ -925,6 +925,9 @@ public:
+     static MethodTable* GetSandboxedStreamParent(Module* pModule, MethodTable* pParentMT);
+ 
+ private:
++    // sbox: refuses a sandboxed type that puts its own code in a Stream slot trusted callers hand memory or streams through
++    static void VerifySandboxedStreamSlots(MethodTable* pMT);
++
+     // Phase CLASS_LOAD_EXACTPARENTS of class loading
+     // Load exact parents and interfaces and dependent structures (generics dictionary, vtable fixes)
+     static void LoadExactParents(MethodTable* pMT);

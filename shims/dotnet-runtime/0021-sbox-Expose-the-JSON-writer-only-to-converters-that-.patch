@@ -1,0 +1,414 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 18:46:29 +0000
+Subject: sbox: Expose the JSON writer only to converters that can be sandboxed
+ code
+
+The writer handed to a custom converter was taken out of reuse, and its
+buffer out of the pool, for every converter that isn't built in. Trusted
+converters (the engine's vector, colour and reference converters) are on
+the hot serialization paths and paid for a protection they don't need:
+about 1.2x time and 2x allocation for any serialization that reached one.
+
+A converter now exposes the writer only if its code can come from a
+context the host marked sandboxed: its type, a base type, or a type
+argument of either, recursively, is defined in an assembly whose load
+context is sandboxed. A trusted generic converter instantiated over a
+sandboxed type counts, since it can call that type's members. The answer
+depends only on the converter's type and is cached on the instance.
+Wrapping converters (nullable, casting, metadata services) answer for the
+converter they wrap, and the nullable converter exposes before writing
+through its element converter directly. AssemblyLoadContext.IsSandboxed is
+read through UnsafeAccessor; where it is missing, as on a runtime without
+the sandbox patches or on the non-.NET targets, every converter that
+isn't built in is exposed, as before.
+---
+ .../src/System.Text.Json.csproj               |   1 +
+ .../Converters/CastingConverter.cs            |   2 +
+ .../JsonMetadataServicesConverter.cs          |   2 +
+ .../Converters/Value/NullableConverter.cs     |   3 +
+ .../Text/Json/Serialization/JsonConverter.cs  |  30 ++++-
+ .../Text/Json/Serialization/SandboxedCode.cs  | 114 ++++++++++++++++++
+ .../CustomConverterTests.KeptWriter.cs        |  96 +++++++++++++--
+ 7 files changed, 234 insertions(+), 14 deletions(-)
+ create mode 100644 src/libraries/System.Text.Json/src/System/Text/Json/Serialization/SandboxedCode.cs
+
+diff --git a/src/libraries/System.Text.Json/src/System.Text.Json.csproj b/src/libraries/System.Text.Json/src/System.Text.Json.csproj
+index ef338ede89d..6a172e2ec28 100644
+--- a/src/libraries/System.Text.Json/src/System.Text.Json.csproj
++++ b/src/libraries/System.Text.Json/src/System.Text.Json.csproj
+@@ -311,6 +311,7 @@ The System.Text.Json library is built-in as part of the shared framework in .NET
+     <Compile Include="System\Text\Json\Serialization\ReferenceHandler.cs" />
+     <Compile Include="System\Text\Json\Serialization\ReferenceHandlerOfT.cs" />
+     <Compile Include="System\Text\Json\Serialization\ReferenceResolver.cs" />
++    <Compile Include="System\Text\Json\Serialization\SandboxedCode.cs" />
+     <Compile Include="System\Text\Json\Serialization\StackFrameObjectState.cs" />
+     <Compile Include="System\Text\Json\Serialization\StackFramePropertyState.cs" />
+     <Compile Include="System\Text\Json\Serialization\WriteStack.cs" />
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/CastingConverter.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/CastingConverter.cs
+index dadc4c056ae..fd03703fb7b 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/CastingConverter.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/CastingConverter.cs
+@@ -41,6 +41,8 @@ internal CastingConverter(JsonConverter sourceConverter)
+ 
+         internal override JsonConverter? SourceConverterForCastingConverter => _sourceConverter;
+ 
++        private protected override bool ComputeMayKeepWriter() => _sourceConverter.MayKeepWriter;
++
+         public override T? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+             => JsonSerializer.UnboxOnRead<T>(_sourceConverter.ReadAsObject(ref reader, typeToConvert, options));
+ 
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/JsonMetadataServicesConverter.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/JsonMetadataServicesConverter.cs
+index fadf0260d2a..2f931b93a88 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/JsonMetadataServicesConverter.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/JsonMetadataServicesConverter.cs
+@@ -45,6 +45,8 @@ public JsonMetadataServicesConverter(JsonConverter<T> converter)
+             HandleNull = converter.HandleNullOnWrite;
+         }
+ 
++        private protected override bool ComputeMayKeepWriter() => Converter.MayKeepWriter;
++
+         internal override bool OnTryRead(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options, scoped ref ReadStack state, out T? value)
+              => Converter.OnTryRead(ref reader, typeToConvert, options, ref state, out value);
+ 
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Value/NullableConverter.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Value/NullableConverter.cs
+index 6ad86322cb7..56cb20f9e03 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Value/NullableConverter.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Value/NullableConverter.cs
+@@ -49,6 +49,8 @@ internal override bool OnTryRead(ref Utf8JsonReader reader, Type typeToConvert,
+             return false;
+         }
+ 
++        private protected override bool ComputeMayKeepWriter() => _elementConverter.MayKeepWriter;
++
+         internal override bool OnTryWrite(Utf8JsonWriter writer, T? value, JsonSerializerOptions options, ref WriteStack state)
+         {
+             if (value is null)
+@@ -80,6 +82,7 @@ public override void Write(Utf8JsonWriter writer, T? value, JsonSerializerOption
+             }
+             else
+             {
++                _elementConverter.ExposeWriterIfExternal(writer);
+                 _elementConverter.Write(writer, value.Value, options);
+             }
+         }
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonConverter.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonConverter.cs
+index 6f1fb0307f7..d8b7faabb99 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonConverter.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonConverter.cs
+@@ -186,17 +186,41 @@ internal JsonConverter<TTarget> CreateCastingConverter<TTarget>()
+         internal bool IsInternalConverter { get; init; }
+ 
+         /// <summary>
+-        /// Called before passing <paramref name="writer"/> to this converter's Write or WriteAsPropertyName: unless the
+-        /// converter is built-in, that is code which can keep the writer (see <see cref="Utf8JsonWriter.Expose"/>).
++        /// Called before passing <paramref name="writer"/> to this converter's Write or WriteAsPropertyName. A converter
++        /// that isn't built in, and whose code can come from a sandboxed load context, can keep the writer
++        /// (see <see cref="Utf8JsonWriter.Expose"/>).
+         /// </summary>
+         internal void ExposeWriterIfExternal(Utf8JsonWriter writer)
+         {
+-            if (!IsInternalConverter)
++            if (!IsInternalConverter && MayKeepWriter)
+             {
+                 writer.Expose();
+             }
+         }
+ 
++        // 0: not known yet, 1: no, 2: yes. Depends only on the converter's type, so one answer serves every options instance.
++        private volatile byte _mayKeepWriter;
++
++        /// <summary>
++        /// Whether the code that runs when this converter is handed a writer can come from a sandboxed load context.
++        /// </summary>
++        internal bool MayKeepWriter
++        {
++            get
++            {
++                byte state = _mayKeepWriter;
++                if (state == 0)
++                {
++                    _mayKeepWriter = state = ComputeMayKeepWriter() ? (byte)2 : (byte)1;
++                }
++
++                return state == 2;
++            }
++        }
++
++        // Converters that wrap another converter and hand it the writer answer for it.
++        private protected virtual bool ComputeMayKeepWriter() => SandboxedCode.MayRun(GetType());
++
+         /// <summary>
+         /// Whether the converter is built-in and handles a number type.
+         /// </summary>
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/SandboxedCode.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/SandboxedCode.cs
+new file mode 100644
+index 00000000000..75c4b53a9a1
+--- /dev/null
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/SandboxedCode.cs
+@@ -0,0 +1,114 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++#if NET
++using System.Reflection;
++using System.Runtime.CompilerServices;
++using System.Runtime.Loader;
++#endif
++
++namespace System.Text.Json.Serialization
++{
++    /// <summary>
++    /// Whether code can come from a load context that a host marked sandboxed: code that runs untrusted, in-process.
++    /// Where that can't be told, the answer is yes.
++    /// </summary>
++    internal static class SandboxedCode
++    {
++        /// <summary>
++        /// Whether code of <paramref name="type"/> can come from a sandboxed load context: the type, any of its base
++        /// types, or any type argument of those, recursively, is defined in an assembly loaded into one. A generic type
++        /// defined elsewhere but instantiated over a sandboxed type can call that type's members.
++        /// </summary>
++        public static bool MayRun(Type type)
++        {
++#if NET
++            for (Type? current = type; current is not null; current = current.BaseType)
++            {
++                if (UsesSandboxedType(current))
++                {
++                    return true;
++                }
++            }
++
++            return false;
++#else
++            return true;
++#endif
++        }
++
++#if NET
++        // The type, its element type or a type argument, recursively, is defined in a sandboxed context. Base types of
++        // arguments aren't walked: trusted code can't derive from sandboxed code, and a sandboxed base makes the
++        // derived type sandboxed itself.
++        private static bool UsesSandboxedType(Type type)
++        {
++            if (IsSandboxed(type.Assembly))
++            {
++                return true;
++            }
++
++            if (type.HasElementType)
++            {
++                return UsesSandboxedType(type.GetElementType()!);
++            }
++
++            if (type.IsConstructedGenericType)
++            {
++                foreach (Type argument in type.GenericTypeArguments)
++                {
++                    if (UsesSandboxedType(argument))
++                    {
++                        return true;
++                    }
++                }
++            }
++
++            return false;
++        }
++#endif
++
++#if NET
++        // Set once the runtime turns out not to have the query (any runtime without the sandbox patches)
++        private static volatile bool s_queryMissing;
++
++        private static bool IsSandboxed(Assembly assembly)
++        {
++            if (assembly == typeof(SandboxedCode).Assembly || assembly == typeof(object).Assembly)
++            {
++                return false;
++            }
++
++            AssemblyLoadContext? context = AssemblyLoadContext.GetLoadContext(assembly);
++            if (context is null)
++            {
++                return true;
++            }
++
++            // The default context can't be marked sandboxed
++            if (context == AssemblyLoadContext.Default)
++            {
++                return false;
++            }
++
++            if (s_queryMissing)
++            {
++                return true;
++            }
++
++            try
++            {
++                return IsContextSandboxed(context);
++            }
++            catch (MissingMethodException)
++            {
++                s_queryMissing = true;
++                return true;
++            }
++        }
++
++        [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "IsSandboxed")]
++        private static extern bool IsContextSandboxed(AssemblyLoadContext context);
++#endif
++    }
++}
+diff --git a/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/Serialization/CustomConverterTests/CustomConverterTests.KeptWriter.cs b/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/Serialization/CustomConverterTests/CustomConverterTests.KeptWriter.cs
+index d8e88ada5ad..ea39afb5db7 100644
+--- a/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/Serialization/CustomConverterTests/CustomConverterTests.KeptWriter.cs
++++ b/src/libraries/System.Text.Json/tests/System.Text.Json.Tests/Serialization/CustomConverterTests/CustomConverterTests.KeptWriter.cs
+@@ -2,26 +2,31 @@
+ // The .NET Foundation licenses this file to you under the MIT license.
+ 
+ using System.IO;
++using System.Reflection;
+ using System.Text.Json.Nodes;
++#if NET
++using System.Runtime.Loader;
++#endif
+ using Xunit;
+ 
+ namespace System.Text.Json.Serialization.Tests
+ {
+     public static partial class CustomConverterTests
+     {
+-        // A custom converter can keep the writer it's given. The serializer must not reuse that writer, or let it reach a
+-        // buffer that goes back to a pool, or whoever keeps it writes into serializations that aren't theirs.
++        // A custom converter can keep the writer it's given. When its code can come from a sandboxed load context, the
++        // serializer must not reuse that writer, or let it reach a buffer that goes back to a pool, or whoever keeps it
++        // writes into serializations that aren't theirs. A converter whose code is all trusted costs nothing extra.
+ 
+         private sealed class KeptWriterBox { }
+ 
+-        private sealed class KeepingConverter : JsonConverter<KeptWriterBox>
++        private sealed class KeepingConverter<T> : JsonConverter<T>
+         {
+             [ThreadStatic]
+             public static Utf8JsonWriter? Kept;
+ 
+-            public override KeptWriterBox Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => throw new NotSupportedException();
++            public override T Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => throw new NotSupportedException();
+ 
+-            public override void Write(Utf8JsonWriter writer, KeptWriterBox value, JsonSerializerOptions options)
++            public override void Write(Utf8JsonWriter writer, T value, JsonSerializerOptions options)
+             {
+                 Kept = writer;
+                 writer.WriteNumberValue(1);
+@@ -35,6 +40,38 @@ private sealed class KeptWriterRecord
+             public string After { get; set; } = new string('a', 100_000);
+         }
+ 
++#if NET
++        // This test assembly loaded a second time, into a context marked sandboxed the way a host marks the contexts it
++        // loads untrusted code into. Without the runtime's sandbox support nothing is marked, and every converter that
++        // isn't built in counts as possibly sandboxed anyway.
++        private sealed class SandboxedCopyContext : AssemblyLoadContext
++        {
++            public SandboxedCopyContext() : base("sandboxed copy of System.Text.Json.Tests") { }
++
++            protected override Assembly? Load(AssemblyName assemblyName) => null;
++        }
++
++        private static readonly Lazy<(Assembly Assembly, bool RuntimeKnowsSandboxes)> s_sandboxedCopy = new(() =>
++        {
++            var context = new SandboxedCopyContext();
++            MethodInfo? mark = typeof(AssemblyLoadContext).GetMethod("MarkSandboxed", BindingFlags.Instance | BindingFlags.NonPublic);
++            mark?.Invoke(context, null);
++
++            return (context.LoadFromAssemblyPath(typeof(CustomConverterTests).Assembly.Location), mark is not null);
++        });
++
++        private static Type SandboxedCopy(Type type) => s_sandboxedCopy.Value.Assembly.GetType(type.FullName!, throwOnError: true)!;
++#else
++        private static Type SandboxedCopy(Type type) => type;
++#endif
++
++        private static Type SandboxedKeepingConverter(Type valueType) => SandboxedCopy(typeof(KeepingConverter<>)).MakeGenericType(valueType);
++
++        private static JsonSerializerOptions OptionsWith(Type converterType) =>
++            new JsonSerializerOptions { TypeInfoResolver = new Metadata.DefaultJsonTypeInfoResolver(), Converters = { (JsonConverter)Activator.CreateInstance(converterType)! } };
++
++        private static Utf8JsonWriter? Kept(Type converterType) => (Utf8JsonWriter?)converterType.GetField("Kept")!.GetValue(null);
++
+         public static TheoryData<string> KeptWriterSerializations => new() { "String", "Utf8Bytes", "Element", "Node", "Document", "Stream", "JsonNode" };
+ 
+         private static string SerializeKeepingWriter(string how, KeptWriterRecord value, JsonSerializerOptions options)
+@@ -62,16 +99,17 @@ private static string SerializeKeepingWriter(string how, KeptWriterRecord value,
+ 
+         [Theory]
+         [MemberData(nameof(KeptWriterSerializations))]
+-        public static void KeptConverterWriter_IsNotTheWriterOfTheNextSerialization(string how)
++        public static void SandboxedConverterWriter_IsNotTheWriterOfTheNextSerialization(string how)
+         {
+-            var options = new JsonSerializerOptions { TypeInfoResolver = new Metadata.DefaultJsonTypeInfoResolver(), Converters = { new KeepingConverter() } };
++            Type converterType = SandboxedKeepingConverter(typeof(KeptWriterBox));
++            JsonSerializerOptions options = OptionsWith(converterType);
+ 
+             SerializeKeepingWriter(how, new KeptWriterRecord(), options);
+-            Utf8JsonWriter? first = KeepingConverter.Kept;
++            Utf8JsonWriter? first = Kept(converterType);
+             Assert.NotNull(first);
+ 
+             string json = SerializeKeepingWriter(how, new KeptWriterRecord(), options);
+-            Assert.NotSame(first, KeepingConverter.Kept);
++            Assert.NotSame(first, Kept(converterType));
+             Assert.Contains("\"Box\":1", json);
+ 
+             // Neither serialization's buffer is reachable from the first writer any more
+@@ -79,10 +117,46 @@ public static void KeptConverterWriter_IsNotTheWriterOfTheNextSerialization(stri
+         }
+ 
+         [Fact]
+-        public static void KeptConverterWriter_OutputIsComplete()
++        public static void TrustedGenericConverterOverASandboxedType_IsExposed()
++        {
++            // The converter's code is trusted, but it's instantiated over a sandboxed type whose members it can call
++            Type sandboxedBox = SandboxedCopy(typeof(KeptWriterBox));
++            Type converterType = typeof(KeepingConverter<>).MakeGenericType(sandboxedBox);
++            JsonSerializerOptions options = OptionsWith(converterType);
++
++            JsonSerializer.Serialize(Activator.CreateInstance(sandboxedBox), sandboxedBox, options);
++            Utf8JsonWriter? first = Kept(converterType);
++            Assert.NotNull(first);
++
++            JsonSerializer.Serialize(Activator.CreateInstance(sandboxedBox), sandboxedBox, options);
++            Assert.NotSame(first, Kept(converterType));
++        }
++
++#if NET
++        [Fact]
++        public static void TrustedConverterWriter_IsReused()
++        {
++            if (!s_sandboxedCopy.Value.RuntimeKnowsSandboxes)
++            {
++                return; // Every external converter is treated as sandboxed
++            }
++
++            // Nothing sandboxed can run, so the cached writer and its pooled buffer stay in use
++            Type converterType = typeof(KeepingConverter<KeptWriterBox>);
++            JsonSerializerOptions options = OptionsWith(converterType);
++
++            JsonSerializer.Serialize(new KeptWriterRecord(), options);
++            Utf8JsonWriter? first = Kept(converterType);
++            JsonSerializer.Serialize(new KeptWriterRecord(), options);
++            Assert.Same(first, Kept(converterType));
++        }
++#endif
++
++        [Fact]
++        public static void SandboxedConverterWriter_OutputIsComplete()
+         {
+             // The converter runs after the buffer has content and before it grows
+-            var options = new JsonSerializerOptions { TypeInfoResolver = new Metadata.DefaultJsonTypeInfoResolver(), Converters = { new KeepingConverter() } };
++            JsonSerializerOptions options = OptionsWith(SandboxedKeepingConverter(typeof(KeptWriterBox)));
+             var record = new KeptWriterRecord();
+ 
+             string json = JsonSerializer.Serialize(record, options);

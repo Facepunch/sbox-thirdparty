@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 17:51:50 +0000
+Subject: sbox: Keep a DeflateStream's unread input out of its base stream's
+ buffer
+
+CopyTo has the base stream push chunks into the inflater, from a buffer
+the base stream owns and often rented from the pool. When the
+destination threw, or the data ended before the chunk did, zlib kept
+pointing into that buffer after the base stream reused or returned it,
+and a later Read inflated whatever another owner had written there.
+
+Before each chunk goes back, the inflater copies the input it hasn't
+consumed into an array of its own, reused across chunks. Reads after a
+failed copy carry on from where it stopped. Replacing input releases the
+old pin.
+---
+ .../Compression/DeflateZLib/DeflateStream.cs  | 58 ++++++++++++-------
+ .../IO/Compression/DeflateZLib/Inflater.cs    | 38 ++++++++++++
+ 2 files changed, 74 insertions(+), 22 deletions(-)
+
+diff --git a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
+index 4ee8a752388..c803343ee14 100644
+--- a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
++++ b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
+@@ -1230,21 +1230,28 @@ private async ValueTask WriteAsyncCore(ReadOnlyMemory<byte> buffer, Cancellation
+ 
+                 // Feed the data from base stream into decompression engine.
+                 _deflateStream._inflater.SetInput(buffer);
+-
+-                // While there's more decompressed data available, forward it to the buffer stream.
+-                while (!_deflateStream._inflater.Finished())
++                try
+                 {
+-                    int bytesRead = _deflateStream._inflater.Inflate(new Span<byte>(_arrayPoolBuffer));
+-                    if (bytesRead > 0)
+-                    {
+-                        await _destination.WriteAsync(new ReadOnlyMemory<byte>(_arrayPoolBuffer, 0, bytesRead), cancellationToken).ConfigureAwait(false);
+-                    }
+-                    else if (_deflateStream._inflater.NeedsInput())
++                    // While there's more decompressed data available, forward it to the buffer stream.
++                    while (!_deflateStream._inflater.Finished())
+                     {
+-                        // only break if we read 0 and ran out of input, if input is still available it may be another GZip payload
+-                        break;
++                        int bytesRead = _deflateStream._inflater.Inflate(new Span<byte>(_arrayPoolBuffer));
++                        if (bytesRead > 0)
++                        {
++                            await _destination.WriteAsync(new ReadOnlyMemory<byte>(_arrayPoolBuffer, 0, bytesRead), cancellationToken).ConfigureAwait(false);
++                        }
++                        else if (_deflateStream._inflater.NeedsInput())
++                        {
++                            // only break if we read 0 and ran out of input, if input is still available it may be another GZip payload
++                            break;
++                        }
+                     }
+                 }
++                finally
++                {
++                    // The base stream may reuse or return its buffer once this completes
++                    _deflateStream._inflater.CopyInputToOwnBuffer();
++                }
+             }
+ 
+             public override void Write(byte[] buffer, int offset, int count)
+@@ -1266,21 +1273,28 @@ public override void Write(byte[] buffer, int offset, int count)
+                 Debug.Assert(_deflateStream._inflater != null);
+                 // Feed the data from base stream into the decompression engine.
+                 _deflateStream._inflater.SetInput(buffer, offset, count);
+-
+-                // While there's more decompressed data available, forward it to the buffer stream.
+-                while (!_deflateStream._inflater.Finished())
++                try
+                 {
+-                    int bytesRead = _deflateStream._inflater.Inflate(new Span<byte>(_arrayPoolBuffer));
+-                    if (bytesRead > 0)
+-                    {
+-                        _destination.Write(_arrayPoolBuffer, 0, bytesRead);
+-                    }
+-                    else if (_deflateStream._inflater.NeedsInput())
++                    // While there's more decompressed data available, forward it to the buffer stream.
++                    while (!_deflateStream._inflater.Finished())
+                     {
+-                        // only break if we read 0 and ran out of input, if input is still available it may be another GZip payload
+-                        break;
++                        int bytesRead = _deflateStream._inflater.Inflate(new Span<byte>(_arrayPoolBuffer));
++                        if (bytesRead > 0)
++                        {
++                            _destination.Write(_arrayPoolBuffer, 0, bytesRead);
++                        }
++                        else if (_deflateStream._inflater.NeedsInput())
++                        {
++                            // only break if we read 0 and ran out of input, if input is still available it may be another GZip payload
++                            break;
++                        }
+                     }
+                 }
++                finally
++                {
++                    // The base stream may reuse or return its buffer once this returns
++                    _deflateStream._inflater.CopyInputToOwnBuffer();
++                }
+             }
+ 
+             public override bool CanWrite => true;
+diff --git a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Inflater.cs b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Inflater.cs
+index e14afbd149d..df96b456e36 100644
+--- a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Inflater.cs
++++ b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Inflater.cs
+@@ -21,6 +21,8 @@ internal sealed class Inflater : IDisposable
+         private readonly int _windowBits;                           // The WindowBits parameter passed to Inflater construction
+         private readonly ZLibNative.ZLibStreamHandle _zlibStream;   // The handle to the primary underlying zlib stream
+         private MemoryHandle _inputBufferHandle;                    // The handle to the buffer that provides input to _zlibStream
++        private byte[]? _ownInput;                                  // Holds input copied out of a caller's buffer
++        private bool _inputIsOwn;                                   // Whether the input is in _ownInput
+         private readonly long _uncompressedSize;
+         private long _currentInflatedCount;
+ 
+@@ -189,14 +191,49 @@ public unsafe void SetInput(ReadOnlyMemory<byte> inputBuffer)
+ 
+             lock (SyncLock)
+             {
++                // Input set by a racing call is replaced, so its pin goes too
++                _inputBufferHandle.Dispose();
+                 _inputBufferHandle = inputBuffer.Pin();
+                 _zlibStream.NextIn = (IntPtr)_inputBufferHandle.Pointer;
+                 _zlibStream.AvailIn = (uint)inputBuffer.Length;
++                _inputIsOwn = false;
+                 _finished = false;
+                 _nonEmptyInput = true;
+             }
+         }
+ 
++        /// <summary>
++        /// Moves input that zlib hasn't consumed yet out of the caller's buffer into one the inflater owns,
++        /// for callers that get their buffer back (to reuse it or return it to a pool) before the input is used up.
++        /// </summary>
++        public unsafe void CopyInputToOwnBuffer()
++        {
++            lock (SyncLock)
++            {
++                if (!IsInputBufferHandleAllocated || _inputIsOwn)
++                {
++                    return;
++                }
++
++                int availIn = (int)_zlibStream.AvailIn;
++                if (availIn == 0)
++                {
++                    DeallocateInputBufferHandle(resetStreamHandle: true);
++                    return;
++                }
++
++                // zlib holds no pointer into _ownInput unless it is the input, so it can be reused
++                byte[] own = _ownInput is { } previous && previous.Length >= availIn ? previous : GC.AllocateUninitializedArray<byte>(availIn);
++                new ReadOnlySpan<byte>((byte*)_zlibStream.NextIn, availIn).CopyTo(own);
++                _ownInput = own;
++
++                _inputBufferHandle.Dispose();
++                _inputBufferHandle = own.AsMemory(0, availIn).Pin();
++                _zlibStream.NextIn = (IntPtr)_inputBufferHandle.Pointer;
++                _inputIsOwn = true;
++            }
++        }
++
+         private void Dispose(bool disposing)
+         {
+             if (!_isDisposed)
+@@ -297,6 +334,7 @@ private void DeallocateInputBufferHandle(bool resetStreamHandle)
+                 }
+ 
+                 _inputBufferHandle.Dispose();
++                _inputIsOwn = false;
+             }
+         }
+ 

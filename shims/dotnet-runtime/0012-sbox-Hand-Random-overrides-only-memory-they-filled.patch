@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 17:11:21 +0000
+Subject: sbox: Hand Random overrides only memory they filled
+
+NextInteger<T> and its range helpers fill a stackalloc of 256 bytes, or
+an array rented from ArrayPool<byte>.Shared, through the virtual
+NextBytes(Span<byte>). CoreLib skips locals init, so an override in a
+type deriving from Random read stale stack or the previous renter's
+data, and by writing nothing got an integer made of it back.
+
+When the instance's type isn't Random or the sealed Random.Shared type,
+the buffer is now cleared before every call to NextBytes, and a size
+beyond the stack buffer is a new array instead of a pooled one. Random
+and Random.Shared still rent and skip the clear.
+
+GetItems' bulk path hands NextBytes 512 bytes of uninitialised stack. It
+was meant for Random and Random.Shared only, recognised by their _impl,
+but a derived instance resurrected by its finalizer after its
+constructor threw before Random's ran has a null _impl, like
+Random.Shared. That path now also requires the instance not to be of a
+derived type.
+
+Sequences for a seed, and from derived types that fill what they are
+given, are unchanged.
+---
+ .../src/System/Random.cs                      | 45 ++++++++++++++++---
+ 1 file changed, 38 insertions(+), 7 deletions(-)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Random.cs b/src/libraries/System.Private.CoreLib/src/System/Random.cs
+index 44643a4ef64..109b834c4e5 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Random.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Random.cs
+@@ -209,17 +209,18 @@ public T NextInteger<T>() where T : IBinaryInteger<T>, IMinMaxValue<T>
+             int topBits = bitLength & 7;
+             byte topMask = topBits == 0 ? byte.MaxValue : (byte)((1 << topBits) - 1);
+ 
++            bool derived = IsDerivedType();
+             byte[]? rented = null;
+             Span<byte> bytes = byteCount <= StackallocThreshold
+                 ? stackalloc byte[StackallocThreshold]
+-                : rented = ArrayPool<byte>.Shared.Rent(byteCount);
++                : derived ? new byte[byteCount] : rented = ArrayPool<byte>.Shared.Rent(byteCount);
+             bytes = bytes.Slice(0, byteCount);
+ 
+             try
+             {
+                 while (true)
+                 {
+-                    NextBytes(bytes);
++                    FillForInteger(bytes, derived);
+                     bytes[^1] &= topMask;
+ 
+                     // Masking clears any sign bit and any bits beyond the shortest width of T.MaxValue,
+@@ -345,17 +346,18 @@ private T NextBinaryIntegerInRange<T>(T maxExclusive) where T : IBinaryInteger<T
+             int topBits = bitLength & 7;
+             byte topMask = topBits == 0 ? byte.MaxValue : (byte)((1 << topBits) - 1);
+ 
++            bool derived = IsDerivedType();
+             byte[]? rented = null;
+             Span<byte> bytes = byteCount <= StackallocThreshold
+                 ? stackalloc byte[StackallocThreshold]
+-                : rented = ArrayPool<byte>.Shared.Rent(byteCount);
++                : derived ? new byte[byteCount] : rented = ArrayPool<byte>.Shared.Rent(byteCount);
+             bytes = bytes.Slice(0, byteCount);
+ 
+             try
+             {
+                 while (true)
+                 {
+-                    NextBytes(bytes);
++                    FillForInteger(bytes, derived);
+                     bytes[^1] &= topMask;
+ 
+                     T value = T.ReadLittleEndian(bytes, isUnsigned: true);
+@@ -384,17 +386,18 @@ private T NextBinaryIntegerFullRange<T>(T minValue, T maxValue) where T : IBinar
+             // Since the range > T.MaxValue, the acceptance rate is > 50%.
+             int byteCount = Math.Max(minValue.GetByteCount(), maxValue.GetByteCount());
+ 
++            bool derived = IsDerivedType();
+             byte[]? rented = null;
+             Span<byte> bytes = byteCount <= StackallocThreshold
+                 ? stackalloc byte[StackallocThreshold]
+-                : rented = ArrayPool<byte>.Shared.Rent(byteCount);
++                : derived ? new byte[byteCount] : rented = ArrayPool<byte>.Shared.Rent(byteCount);
+             bytes = bytes.Slice(0, byteCount);
+ 
+             try
+             {
+                 while (true)
+                 {
+-                    NextBytes(bytes);
++                    FillForInteger(bytes, derived);
+ 
+                     T value = T.ReadLittleEndian(bytes, isUnsigned: false);
+                     if (value >= minValue && value < maxValue)
+@@ -412,6 +415,31 @@ private T NextBinaryIntegerFullRange<T>(T minValue, T maxValue) where T : IBinar
+             }
+         }
+ 
++        /// <summary>
++        /// Gets whether this instance's virtual members may be overrides from a type deriving from <see cref="Random"/>,
++        /// rather than the implementations in this file.
++        /// </summary>
++        /// <remarks>
++        /// An override must never be handed memory it did not fill itself: not uninitialised stack, not an array
++        /// rented from <see cref="ArrayPool{T}.Shared"/>, nor anything else it could read or get back as a result.
++        /// </remarks>
++        private bool IsDerivedType() => GetType() != typeof(Random) && this is not ThreadSafeRandom;
++
++        /// <summary>Fills <paramref name="bytes"/> with <see cref="NextBytes(Span{byte})"/> for generating an integer.</summary>
++        /// <param name="bytes">A buffer that may hold uninitialised stack or a previous draw.</param>
++        /// <param name="derived">The result of <see cref="IsDerivedType"/>.</param>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private void FillForInteger(Span<byte> bytes, bool derived)
++        {
++            if (derived)
++            {
++                // An override sees, and leaves behind when it writes nothing, only zeros.
++                bytes.Clear();
++            }
++
++            NextBytes(bytes);
++        }
++
+         /// <summary>Returns a random binary floating-point number of type <typeparamref name="T"/> that is greater than or equal to 0.0, and less than 1.0.</summary>
+         /// <typeparam name="T">The type of floating-point number to generate.</typeparam>
+         /// <returns>A binary floating-point number of type <typeparamref name="T"/> in the range [0.0, 1.0).</returns>
+@@ -491,9 +519,12 @@ public unsafe void GetItems<T>(ReadOnlySpan<T> choices, Span<T> destination)
+             // However, we can only do that if this instance is Random.Shared or an instance created with
+             // `new Random()`. If it was created with a seed, changing which members we call and how many
+             // times may result in a visible difference in the sequence of output items. Similarly if it's
+-            // a derived instance, which overrides get called and when is observable.
++            // a derived instance, which overrides get called and when is observable. A derived instance must
++            // also never get here because the bulk path hands NextBytes uninitialised stack, and one can have
++            // a null _impl: its finalizer can resurrect it when its constructor threw before Random's ran.
+             ImplBase impl = _impl;
+             if ((impl is null || impl.GetType() == typeof(XoshiroImpl)) &&
++                !IsDerivedType() &&
+                 choices.Length <= 256)
+             {
+                 // Get stack space to store random bytes. This size was chosen to balance between
