@@ -5,7 +5,11 @@ with the patch series in this folder applied, laid out as a .NET root for sbox's
 `game/bin/dotnet`. Local Windows builds only; nothing here is built by a workflow or shipped.
 
 The patches are `*.patch` files from `git format-patch`, applied in file name order with
-`git am --3way`. There are none yet, so the build is stock 11.0.1.
+`git am --3way`. Without them the build is stock 11.0.1.
+
+| Patches | What they do |
+|---------|--------------|
+| 0001–0003 | `StringBuilder` stays memory-safe when calls on one instance race, so sbox gives packages the real type |
 
 ## Building
 
