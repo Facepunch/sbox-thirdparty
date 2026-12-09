@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 13:57:30 +0000
+Subject: sbox: Keep StringBuilder memory-safe when calls race
+
+StringBuilder's chunk fields are read and written without synchronization,
+so racing calls on one instance can leave them disagreeing with each other
+and with the chunk list. A few places still let those fields bound a memory
+access that is not bounds checked:
+
+- Append(ref char, int) checked the room in the current chunk with a 32-bit
+  sum that wraps when the chunk length is negative, then wrote through
+  Unsafe.Add past the start of the buffer.
+- AppendWithExpansion re-read the chunk after the caller's check and copied
+  (buffer length - chunk length) chars from the caller's buffer. When a
+  racing Clear or Capacity change made more room, it read past the end of
+  the source string or array and appended whatever followed it in memory,
+  object headers and method table pointers included. A negative remainder
+  then went into an unchecked span.
+- ToString checked each chunk with one sum, so a negative chunk offset
+  passed and Memmove wrote before the start of the new string.
+- ReplaceAllInChunk copied the gaps between replacements from a ref into
+  the chunk's current buffer with a count taken from the buffer the matches
+  were found in, and ReplaceInPlaceAtChunk sized its reads of the caller's
+  buffer from chunk fields.
+
+Read the fields into locals and validate them before any unchecked access,
+check each bound of the ToString copy on its own, and pass ReplaceInPlaceAtChunk
+a span so its source is only ever sliced with a bounds check. Inconsistent
+state throws the same ArgumentOutOfRangeException ToString already threw for
+it. Every other member already went through bounds-checked spans and
+indexers. Single-threaded behaviour is unchanged.
+---
+ .../src/System/Text/StringBuilder.cs          | 97 +++++++++++++------
+ 1 file changed, 68 insertions(+), 29 deletions(-)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Text/StringBuilder.cs b/src/libraries/System.Private.CoreLib/src/System/Text/StringBuilder.cs
+index deb119d4702..895a68974c8 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Text/StringBuilder.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Text/StringBuilder.cs
+@@ -29,6 +29,12 @@ public sealed partial class StringBuilder : ISerializable
+         // a chunk of the string.  It turns out string as a whole can also be represented as just a chunk,
+         // so that is what we do.
+         //
++        // StringBuilder is not thread-safe, but racing calls on one instance must not break memory safety.
++        // The chunk fields are read and written without synchronization, so under a race they can disagree
++        // with each other and with the chunk list. Nothing may rely on their invariants to bound a memory
++        // access that isn't bounds checked: such code copies the fields it needs into locals and validates
++        // them first, and only the caller's own arguments may size a read of the caller's buffer.
++        //
+         // Chunk buffers are allocated zeroed rather than uninitialized. Racing calls on one instance can
+         // leave a chunk's length covering characters that were never written, and those must not expose
+         // whatever memory the buffer was carved from.
+@@ -320,26 +326,35 @@ public override string ToString()
+         {
+             AssertInvariants();
+ 
+-            if (Length == 0)
++            int length = Length;
++            if (length == 0)
+             {
+                 return string.Empty;
+             }
+ 
+-            string result = string.FastAllocateString(Length);
++            if (length < 0)
++            {
++                ThrowConcurrentOperationsNotSupported();
++            }
++
++            string result = string.FastAllocateString(length);
+             StringBuilder? chunk = this;
+             do
+             {
+-                if (chunk.m_ChunkLength > 0)
+-                {
+-                    // Copy these into local variables so that they are stable even in the presence of race conditions
+-                    char[] sourceArray = chunk.m_ChunkChars;
+-                    int chunkOffset = chunk.m_ChunkOffset;
+-                    int chunkLength = chunk.m_ChunkLength;
++                // Copy these into local variables so that they are stable even in the presence of race conditions
++                char[] sourceArray = chunk.m_ChunkChars;
++                int chunkOffset = chunk.m_ChunkOffset;
++                int chunkLength = chunk.m_ChunkLength;
+ 
+-                    // Check that we will not overrun our boundaries.
+-                    if ((uint)(chunkLength + chunkOffset) > (uint)result.Length || (uint)chunkLength > (uint)sourceArray.Length)
++                if (chunkLength != 0)
++                {
++                    // Check that we will not overrun our boundaries. Each bound is checked on its own so that
++                    // no sum can overflow, and a negative offset or length fails as a large unsigned value.
++                    if ((uint)chunkLength > (uint)sourceArray.Length ||
++                        (uint)chunkOffset > (uint)result.Length ||
++                        (uint)chunkLength > (uint)(result.Length - chunkOffset))
+                     {
+-                        throw new ArgumentOutOfRangeException(null, SR.InvalidOperation_ConcurrentOperationsNotSupported);
++                        ThrowConcurrentOperationsNotSupported();
+                     }
+ 
+                     Buffer.Memmove(
+@@ -354,6 +369,11 @@ ref MemoryMarshal.GetArrayDataReference(sourceArray),
+             return result;
+         }
+ 
++        /// <summary>Throws when racing calls have left the chunk fields inconsistent.</summary>
++        [DoesNotReturn]
++        private static void ThrowConcurrentOperationsNotSupported() =>
++            throw new ArgumentOutOfRangeException(null, SR.InvalidOperation_ConcurrentOperationsNotSupported);
++
+         /// <summary>
+         /// Creates a string from a substring of this builder.
+         /// </summary>
+@@ -989,7 +1009,7 @@ private StringBuilder Insert(int index, ReadOnlySpan<char> value, int count)
+ 
+             while (count > 0)
+             {
+-                ReplaceInPlaceAtChunk(ref chunk!, ref indexInChunk, ref MemoryMarshal.GetReference(value), value.Length);
++                ReplaceInPlaceAtChunk(ref chunk!, ref indexInChunk, value);
+                 --count;
+             }
+ 
+@@ -2360,7 +2380,8 @@ private void Append(ref char value, int valueCount)
+                 char[] chunkChars = m_ChunkChars;
+                 int chunkLength = m_ChunkLength;
+ 
+-                if (((uint)chunkLength + (uint)valueCount) <= (uint)chunkChars.Length)
++                // Widened so the sum can't wrap: a racing call can leave chunkLength negative.
++                if (((ulong)(uint)chunkLength + (uint)valueCount) <= (uint)chunkChars.Length)
+                 {
+                     ref char destination = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(chunkChars), chunkLength);
+                     if (valueCount <= 2)
+@@ -2395,16 +2416,31 @@ private void AppendWithExpansion(ref char value, int valueCount)
+                 throw new ArgumentOutOfRangeException(nameof(valueCount), SR.ArgumentOutOfRange_LengthGreaterThanCapacity);
+             }
+ 
++            // Read the current chunk once. A racing call can have changed it since the caller's check, so
++            // the room in it can now exceed valueCount, and value must never be read past valueCount.
++            char[] chunkChars = m_ChunkChars;
++            int chunkLength = m_ChunkLength;
++            if ((uint)chunkLength > (uint)chunkChars.Length)
++            {
++                ThrowConcurrentOperationsNotSupported();
++            }
++
+             // Copy the first chunk
+-            int firstLength = m_ChunkChars.Length - m_ChunkLength;
++            int firstLength = Math.Min(chunkChars.Length - chunkLength, valueCount);
+             if (firstLength > 0)
+             {
+-                new ReadOnlySpan<char>(ref value, firstLength).CopyTo(m_ChunkChars.AsSpan(m_ChunkLength));
+-                m_ChunkLength = m_ChunkChars.Length;
++                new ReadOnlySpan<char>(ref value, firstLength).CopyTo(chunkChars.AsSpan(chunkLength));
++                m_ChunkLength = chunkLength + firstLength;
+             }
+ 
+             // Expand the builder to add another chunk.
+             int restLength = valueCount - firstLength;
++            if (restLength == 0)
++            {
++                // Only possible when a racing call made room in the current chunk.
++                return;
++            }
++
+             ExpandByABlock(restLength);
+             Debug.Assert(m_ChunkLength == 0, "A new block was not created.");
+ 
+@@ -2428,7 +2464,7 @@ private void Insert(int index, ref char value, int valueCount)
+             if (valueCount > 0)
+             {
+                 MakeRoom(index, valueCount, out StringBuilder chunk, out int indexInChunk, false);
+-                ReplaceInPlaceAtChunk(ref chunk!, ref indexInChunk, ref value, valueCount);
++                ReplaceInPlaceAtChunk(ref chunk!, ref indexInChunk, new ReadOnlySpan<char>(ref value, valueCount));
+             }
+         }
+ 
+@@ -2468,7 +2504,7 @@ private void ReplaceAllInChunk(ReadOnlySpan<int> replacements, StringBuilder sou
+             while (true)
+             {
+                 // Copy in the new string for the ith replacement
+-                ReplaceInPlaceAtChunk(ref targetChunk!, ref targetIndexInChunk, ref MemoryMarshal.GetReference<char>(value), value.Length);
++                ReplaceInPlaceAtChunk(ref targetChunk!, ref targetIndexInChunk, value);
+                 int gapStart = replacements[i] + removeCount;
+                 i++;
+                 if ((uint)i >= replacements.Length)
+@@ -2482,8 +2518,9 @@ private void ReplaceAllInChunk(ReadOnlySpan<int> replacements, StringBuilder sou
+                 Debug.Assert(gapEnd <= sourceChunk.m_ChunkLength, "gap too big");
+                 if (delta != 0)     // can skip the sliding of gaps if source an target string are the same size.
+                 {
+-                    // Copy the gap data between the current replacement and the next replacement
+-                    ReplaceInPlaceAtChunk(ref targetChunk!, ref targetIndexInChunk, ref sourceChunk.m_ChunkChars[gapStart], gapEnd - gapStart);
++                    // Copy the gap data between the current replacement and the next replacement. The positions were
++                    // found in the chunk earlier, so slice the buffer it has now with a bounds check.
++                    ReplaceInPlaceAtChunk(ref targetChunk!, ref targetIndexInChunk, sourceChunk.m_ChunkChars.AsSpan(gapStart, gapEnd - gapStart));
+                 }
+                 else
+                 {
+@@ -2549,11 +2586,14 @@ private bool StartsWith(StringBuilder chunk, int indexInChunk, int count, ReadOn
+         /// The index in <paramref name="chunk"/> to start replacing characters at.
+         /// Receives the index at which character replacement ends.
+         /// </param>
+-        /// <param name="value">The reference to the start of the character buffer.</param>
+-        /// <param name="count">The number of characters in the buffer.</param>
+-        private void ReplaceInPlaceAtChunk(ref StringBuilder? chunk, ref int indexInChunk, ref char value, int count)
++        /// <param name="value">The characters to copy in.</param>
++        /// <remarks>
++        /// The amount copied into each chunk comes from chunk fields that a racing call can change, so
++        /// <paramref name="value"/> is only ever sliced with a bounds check, never read past its length.
++        /// </remarks>
++        private void ReplaceInPlaceAtChunk(ref StringBuilder? chunk, ref int indexInChunk, ReadOnlySpan<char> value)
+         {
+-            if (count != 0)
++            if (!value.IsEmpty)
+             {
+                 while (true)
+                 {
+@@ -2561,8 +2601,8 @@ private void ReplaceInPlaceAtChunk(ref StringBuilder? chunk, ref int indexInChun
+                     int lengthInChunk = chunk.m_ChunkLength - indexInChunk;
+                     Debug.Assert(lengthInChunk >= 0, "Index isn't in the chunk.");
+ 
+-                    int lengthToCopy = Math.Min(lengthInChunk, count);
+-                    new ReadOnlySpan<char>(ref value, lengthToCopy).CopyTo(chunk.m_ChunkChars.AsSpan(indexInChunk));
++                    int lengthToCopy = Math.Min(lengthInChunk, value.Length);
++                    value.Slice(0, lengthToCopy).CopyTo(chunk.m_ChunkChars.AsSpan(indexInChunk));
+ 
+                     // Advance the index.
+                     indexInChunk += lengthToCopy;
+@@ -2571,12 +2611,11 @@ private void ReplaceInPlaceAtChunk(ref StringBuilder? chunk, ref int indexInChun
+                         chunk = Next(chunk);
+                         indexInChunk = 0;
+                     }
+-                    count -= lengthToCopy;
+-                    if (count == 0)
++                    value = value.Slice(lengthToCopy);
++                    if (value.IsEmpty)
+                     {
+                         break;
+                     }
+-                    value = ref Unsafe.Add(ref value, lengthToCopy);
+                 }
+             }
+         }

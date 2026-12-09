@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 13:57:42 +0000
+Subject: sbox: Stop StringBuilder loops that a race leaves without progress
+
+After a race, Replace(ReadOnlySpan<char>, ReadOnlySpan<char>, int, int) can
+find the chunk for its next index already ending at that index while count,
+taken from the length before the race, is still positive. It then looped
+forever without touching memory, even once the race was over. A stress run
+with sixteen threads left every one of them spinning there within seconds.
+ReplaceInPlaceAtChunk had the same shape when Next returns the chunk it was
+given.
+
+Neither can happen while the chunk fields are consistent, so throw the
+concurrent-operations ArgumentOutOfRangeException instead.
+---
+ .../src/System/Text/StringBuilder.cs            | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Text/StringBuilder.cs b/src/libraries/System.Private.CoreLib/src/System/Text/StringBuilder.cs
+index 895a68974c8..34a72906e38 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Text/StringBuilder.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Text/StringBuilder.cs
+@@ -2180,7 +2180,14 @@ public unsafe StringBuilder Replace(ReadOnlySpan<char> oldValue, ReadOnlySpan<ch
+                 // find all occurrences of it contained entirely within the chunk. We stop searching
+                 // once we're within oldValue.Length from the end of the chunk (or count limit), at which point
+                 // we need to consider a value that bridges between two chunks.
+-                ReadOnlySpan<char> remainingChunk = chunk.m_ChunkChars.AsSpan(indexInChunk, Math.Min(chunk.m_ChunkLength - indexInChunk, count));
++                int lengthInChunk = chunk.m_ChunkLength - indexInChunk;
++                if (lengthInChunk <= 0)
++                {
++                    // Racing calls have shortened the builder under count, and this would never advance.
++                    ThrowConcurrentOperationsNotSupported();
++                }
++
++                ReadOnlySpan<char> remainingChunk = chunk.m_ChunkChars.AsSpan(indexInChunk, Math.Min(lengthInChunk, count));
+                 while (oldValue.Length <= remainingChunk.Length)
+                 {
+                     // Find the next match.
+@@ -2608,7 +2615,13 @@ private void ReplaceInPlaceAtChunk(ref StringBuilder? chunk, ref int indexInChun
+                     indexInChunk += lengthToCopy;
+                     if (indexInChunk >= chunk.m_ChunkLength)
+                     {
+-                        chunk = Next(chunk);
++                        StringBuilder? next = Next(chunk);
++                        if (next == chunk)
++                        {
++                            // The chunk offsets disagree, and this would never advance.
++                            ThrowConcurrentOperationsNotSupported();
++                        }
++                        chunk = next;
+                         indexInChunk = 0;
+                     }
+                     value = value.Slice(lengthToCopy);

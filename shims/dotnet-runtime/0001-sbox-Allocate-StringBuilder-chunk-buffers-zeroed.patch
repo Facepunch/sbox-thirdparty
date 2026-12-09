@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 13:40:22 +0000
+Subject: sbox: Allocate StringBuilder chunk buffers zeroed
+
+StringBuilder took its chunk buffers from GC.AllocateUninitializedArray, so a
+buffer of 1024 chars or more could hold whatever the GC heap held before.
+That was only safe while a chunk's length never covered characters that had
+not been written. Racing calls on one instance break that: a formatted
+append adds its char count to a length another thread has moved, and a
+Capacity or Length change can swap in a new buffer while another thread
+appends to the old one. Uninitialized characters then reach ToString and
+everything else that reads the builder.
+
+Allocate every chunk buffer with new char[]. Arrays under 1024 chars were
+already allocated that way, and larger chunks pay one clear for characters
+that are then filled one append at a time.
+---
+ .../src/System/Text/StringBuilder.cs           | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Text/StringBuilder.cs b/src/libraries/System.Private.CoreLib/src/System/Text/StringBuilder.cs
+index 32a3d7ce09a..deb119d4702 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Text/StringBuilder.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Text/StringBuilder.cs
+@@ -28,6 +28,10 @@ public sealed partial class StringBuilder : ISerializable
+         // A StringBuilder is internally represented as a linked list of blocks each of which holds
+         // a chunk of the string.  It turns out string as a whole can also be represented as just a chunk,
+         // so that is what we do.
++        //
++        // Chunk buffers are allocated zeroed rather than uninitialized. Racing calls on one instance can
++        // leave a chunk's length covering characters that were never written, and those must not expose
++        // whatever memory the buffer was carved from.
+ 
+         /// <summary>
+         /// The character buffer for this chunk.
+@@ -136,7 +140,7 @@ public StringBuilder(string? value, int startIndex, int length, int capacity)
+             }
+             capacity = Math.Max(capacity, length);
+ 
+-            m_ChunkChars = GC.AllocateUninitializedArray<char>(capacity);
++            m_ChunkChars = new char[capacity];
+             m_ChunkLength = length;
+ 
+             value.AsSpan(startIndex, length).CopyTo(m_ChunkChars);
+@@ -162,7 +166,7 @@ public StringBuilder(int capacity, int maxCapacity)
+             }
+ 
+             m_MaxCapacity = maxCapacity;
+-            m_ChunkChars = GC.AllocateUninitializedArray<char>(capacity);
++            m_ChunkChars = new char[capacity];
+         }
+ 
+         private StringBuilder(SerializationInfo info, StreamingContext context)
+@@ -216,7 +220,7 @@ private StringBuilder(SerializationInfo info, StreamingContext context)
+ 
+             // Assign
+             m_MaxCapacity = persistedMaxCapacity;
+-            m_ChunkChars = GC.AllocateUninitializedArray<char>(persistedCapacity);
++            m_ChunkChars = new char[persistedCapacity];
+             persistedString.CopyTo(0, m_ChunkChars, 0, persistedString.Length);
+             m_ChunkLength = persistedString.Length;
+             AssertInvariants();
+@@ -281,7 +285,7 @@ public int Capacity
+                 if (Capacity != value)
+                 {
+                     int newLen = value - m_ChunkOffset;
+-                    char[] newArray = GC.AllocateUninitializedArray<char>(newLen);
++                    char[] newArray = new char[newLen];
+                     Array.Copy(m_ChunkChars, newArray, m_ChunkLength);
+                     m_ChunkChars = newArray;
+                 }
+@@ -460,7 +464,7 @@ public int Length
+                         {
+                             // We crossed a chunk boundary when reducing the Length. We must replace this middle-chunk with a new larger chunk,
+                             // to ensure the capacity we want is preserved.
+-                            char[] newArray = GC.AllocateUninitializedArray<char>(newLen);
++                            char[] newArray = new char[newLen];
+                             Array.Copy(chunk.m_ChunkChars, newArray, chunk.m_ChunkLength);
+                             m_ChunkChars = newArray;
+                         }
+@@ -2652,7 +2656,7 @@ private void ExpandByABlock(int minBlockCharCount)
+             }
+ 
+             // Allocate the array before updating any state to avoid leaving inconsistent state behind in case of out of memory exception
+-            char[] chunkChars = GC.AllocateUninitializedArray<char>(newBlockLength);
++            char[] chunkChars = new char[newBlockLength];
+ 
+             // Move all of the data from this chunk to a new one, via a few O(1) reference adjustments.
+             // Then, have this chunk point to the new one as its predecessor.
+@@ -2792,7 +2796,7 @@ private StringBuilder(int size, int maxCapacity, StringBuilder? previousBlock)
+             Debug.Assert(size > 0);
+             Debug.Assert(maxCapacity > 0);
+ 
+-            m_ChunkChars = GC.AllocateUninitializedArray<char>(size);
++            m_ChunkChars = new char[size];
+             m_MaxCapacity = maxCapacity;
+             m_ChunkPrevious = previousBlock;
+             if (previousBlock != null)
