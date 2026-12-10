@@ -71,8 +71,9 @@ as Microsoft's cross-build images have it, it builds with `--cross` against that
 
 ## Releases
 
-`.github/workflows/dotnet-runtime.yml` builds each platform, checks the layout and runs it
-(`dotnet --info` with an SDK) before it publishes anything:
+`.github/workflows/dotnet-runtime.yml` builds each platform, checks the layout and runs `smoke/`
+on it (a small app that allocates, collects and checks it got the layout's runtime) before it
+publishes anything:
 
 ```sh
 gh workflow run dotnet-runtime.yml -f lib_version=v11.0.1                    # all platforms
