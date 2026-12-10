@@ -23,12 +23,13 @@ The patches are `*.patch` files from `git format-patch`, applied in file name or
 | 0022–0024 | JIT: CSE, redundant branch elimination and strength reduction never take a bounds check, or a length used as one, from a different load of a field than the array being accessed |
 | 0025 | The stream override refusal of 0009–0011 also covers a class that derives from a sandboxed class without being in a sandboxed module itself, which is what a script class is |
 | 0026 | JIT: a loop cloned for `a[i][j]` indexes the one load of `a[i]` whose length its conditions tested, and isn't cloned for that access when the loop could change `a[i]` |
-| 0027–0029 | The garbage collector is [Satori](https://github.com/VSadov/Satori) (its `main` at `b3f6bacda9`) instead of the stock one: the collector, its edits to CoreCLR, and its edits to NativeAOT, which the build compiles and sbox doesn't run |
-| 0030 | Each Satori setting also has a runtime config name, `System.GC.Satori.<Name>`, so a host sets it where it sets the stock collector's, and `GC.GetConfigurationVariables()` lists it |
-| 0031–0033 | Satori reports what sbox's tools read: an allocation tick for every object of 100 KB or more, generation sizes in `GC.GetGCMemoryInfo`, and the last collection's heap size without waiting for the next collection |
+| 0027 | `OfType<T>().Select(f).Last()` runs the selector only on the element whose type it tested, when another thread changes the source array |
+| 0028–0030 | The garbage collector is [Satori](https://github.com/VSadov/Satori) (its `main` at `b3f6bacda9`) instead of the stock one: the collector, its edits to CoreCLR, and its edits to NativeAOT, which the build compiles and sbox doesn't run |
+| 0031 | Each Satori setting also has a runtime config name, `System.GC.Satori.<Name>`, so a host sets it where it sets the stock collector's, and `GC.GetConfigurationVariables()` lists it |
+| 0032–0034 | Satori reports what sbox's tools read: an allocation tick for every object of 100 KB or more, generation sizes in `GC.GetGCMemoryInfo`, and the last collection's heap size without waiting for the next collection |
 
-A runtime has one collector, chosen when it's built: with 0027 and later it's Satori, and nothing
-at run time switches back. For the stock collector, build from a folder holding only 0001–0026
+A runtime has one collector, chosen when it's built: with 0028 and later it's Satori, and nothing
+at run time switches back. For the stock collector, build from a folder holding only 0001–0027
 (`-PatchDir`). sbox's launchers set both collectors' settings and each reads only its own.
 
 ## Building

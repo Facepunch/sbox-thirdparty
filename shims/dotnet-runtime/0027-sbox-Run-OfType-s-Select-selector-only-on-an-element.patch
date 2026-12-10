@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Thu, 10 Dec 2026 15:46:46 +0000
+Subject: sbox: Run OfType's Select selector only on an element the type test
+ passed
+
+OfType<TResult>().Select(selector) over a source that is an IEnumerable<object>
+turns into a WhereSelectIterator over object with "o is TResult" as the
+predicate and the caller's Func<TResult, TResult2> reinterpreted with
+Unsafe.As as a Func<object, TResult2>. That is only sound if the selector sees
+exactly the element the predicate accepted. When the source is an object[] the
+iterator is an ArrayWhereSelectIterator, and its TryGetLast (Last,
+LastOrDefault) read source[i] once for the predicate and again for the
+selector. Another thread storing a non-TResult into that slot between the two
+reads made the selector run on an object of the wrong type: type confusion in
+framework code from allowed APIs only. List<T>-backed ListWhereSelectIterator
+shares the same TryGetLast.
+
+TryGetLast now reads each element once into a local and passes that to both
+delegates. Every other path OfType reaches already reads once: MoveNext, and
+the ToArray, ToList, Count, First, ElementAt and Contains helpers, iterate a
+span or an enumerator into a local; the IEnumerable<object> iterator takes
+Current once; OfTypeIterator's own overrides pattern-match into a local; Cast
+uses checked casts. No change in speed or allocation.
+
+ArrayWhereIterator and ListWhereIterator TryGetLast still read twice; with no
+reinterpreted delegate that can only return a different, correctly typed
+element, so they are left as upstream.
+---
+ .../System.Linq/src/System/Linq/Where.SpeedOpt.cs          | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/libraries/System.Linq/src/System/Linq/Where.SpeedOpt.cs b/src/libraries/System.Linq/src/System/Linq/Where.SpeedOpt.cs
+index a8e12da5172..c30ca4d4995 100644
+--- a/src/libraries/System.Linq/src/System/Linq/Where.SpeedOpt.cs
++++ b/src/libraries/System.Linq/src/System/Linq/Where.SpeedOpt.cs
+@@ -491,10 +491,13 @@ public static List<TResult> ToList(ReadOnlySpan<TSource> source, Func<TSource, b
+             {
+                 for (int i = source.Length - 1; i >= 0; i--)
+                 {
+-                    if (predicate(source[i]))
++                    // Read the element once: OfType<T>().Select passes a selector that is only valid for
++                    // elements the predicate accepted, and the source may be changed by another thread.
++                    TSource item = source[i];
++                    if (predicate(item))
+                     {
+                         found = true;
+-                        return selector(source[i]);
++                        return selector(item);
+                     }
+                 }
+ 
