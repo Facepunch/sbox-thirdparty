@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+#
+# Builds dotnet/runtime at a tag, with this folder's patches applied, and lays the result out as a
+# .NET root (host/, shared/Microsoft.NETCore.App/<version>, dotnet) for sbox's game/bin/dotnet.
+#
+# The Linux and macOS counterpart of Build-Runtime.ps1: the same steps, subset and versioning
+# properties (README.md says what each is for). Unix has no long path problem, so this runs
+# ./build.sh, which adds the arguments build.cmd would.
+#
+#   build-runtime.sh --runtime-repo <clone> --output-dir <dir> [--output-dir <dir>...]
+#                    [--tag v11.0.1] [--patch-dir <dir>] [--configuration Release|Debug|Checked]
+#                    [--arch x64|arm64] [--skip-checkout] [--skip-build] [-- <more build.sh arguments>]
+#
+# --skip-checkout rebuilds the tree as it is, --skip-build only lays out the last build. With
+# ROOTFS_DIR set, as Microsoft's cross-build images have it, the build is a --cross build against
+# that rootfs, which is what gives official Linux builds their old glibc floor.
+
+set -euo pipefail
+
+die() { echo "error: $*" >&2; exit 1; }
+
+repo=
+tag=v11.0.1
+patch_dir=
+configuration=Release
+arch=
+skip_checkout=0
+skip_build=0
+outputs=()
+extra=()
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--runtime-repo) repo="$2"; shift 2 ;;
+		--output-dir) outputs+=("$2"); shift 2 ;;
+		--tag) tag="$2"; shift 2 ;;
+		--patch-dir) patch_dir="$2"; shift 2 ;;
+		--configuration) configuration="$2"; shift 2 ;;
+		--arch) arch="$2"; shift 2 ;;
+		--skip-checkout) skip_checkout=1; shift ;;
+		--skip-build) skip_build=1; shift ;;
+		--) shift; extra=("$@"); break ;;
+		*) die "unknown argument $1" ;;
+	esac
+done
+
+[ -n "$repo" ] || die "--runtime-repo is required"
+[ ${#outputs[@]} -gt 0 ] || die "--output-dir is required"
+case "$configuration" in Release|Debug|Checked) ;; *) die "--configuration must be Release, Debug or Checked" ;; esac
+
+repo="$(cd "$repo" && pwd)"
+if [ ! -f "$repo/build.sh" ] || [ ! -f "$repo/eng/common/build.sh" ]; then die "$repo isn't a dotnet/runtime checkout"; fi
+
+[ -n "$patch_dir" ] || patch_dir="$(dirname "${BASH_SOURCE[0]}")"
+[ -d "$patch_dir" ] || die "No patch folder at $patch_dir"
+patch_dir="$(cd "$patch_dir" && pwd)"
+
+case "$(uname -s)" in
+	Linux) os=linux ;;
+	Darwin) os=osx ;;
+	*) die "Linux and macOS only; Build-Runtime.ps1 builds on Windows" ;;
+esac
+if [ -z "$arch" ]; then
+	case "$(uname -m)" in
+		x86_64|amd64) arch=x64 ;;
+		aarch64|arm64) arch=arm64 ;;
+		*) die "Unknown machine $(uname -m); pass --arch" ;;
+	esac
+fi
+rid="$os-$arch"
+
+g() { git -C "$repo" "$@"; }
+
+#
+# Check out the tag and apply the patches
+#
+# The names start with their number, so the glob's order is the series' order in any locale
+patches=()
+for patch in "$patch_dir"/*.patch; do
+	[ -f "$patch" ] && patches+=("$patch")
+done
+
+if [ "$skip_checkout" = 0 ]; then
+	[ -z "$(g status --porcelain --untracked-files=no)" ] || die "$repo has uncommitted changes; commit or discard them first"
+
+	g -c advice.detachedHead=false checkout --quiet --detach "refs/tags/$tag"
+	echo "Checked out $tag ($(g rev-parse --short HEAD))"
+
+	if [ ${#patches[@]} -gt 0 ]; then
+		# git am records a committer; a clone without an identity would refuse. The same identity as
+		# Build-Runtime.ps1, so every platform's build of a series has the same commits.
+		if [ -z "$(g config user.email || true)" ]; then
+			export GIT_COMMITTER_NAME='sbox runtime build'
+			export GIT_COMMITTER_EMAIL='runtime-build@localhost'
+		fi
+
+		# Dated as written, so the same series gives the same commits (and the same commit in CoreLib's version)
+		if ! g am --3way --keep-cr --committer-date-is-author-date "${patches[@]}"; then
+			g am --abort || true
+			die "A patch didn't apply to $tag; the tree is back at $tag"
+		fi
+	fi
+	echo "Applied ${#patches[@]} patch(es) from $patch_dir"
+fi
+
+commit="$(g rev-parse HEAD)"
+described="$(g describe --tags --always HEAD)"
+# What the layout records as applied: the patch files, or with --skip-checkout, when none were applied here, what the tree has over the tag
+series=()
+if [ "$skip_checkout" = 1 ]; then
+	while IFS= read -r subject; do series+=("$subject"); done < <(g log --reverse --format=%s "refs/tags/$tag..HEAD")
+else
+	for patch in ${patches[@]+"${patches[@]}"}; do series+=("$(basename "$patch")"); done
+fi
+# The tag commit's time in UTC, in the one form both Arcade and NuGet's pack read
+tag_date="$(TZ=UTC g log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd "refs/tags/$tag^{commit}")"
+
+#
+# Build
+#
+# The same subset and versioning properties as Build-Runtime.ps1; build.sh adds
+# FeatureDynamicCodeCompiled=true, -tl:false and -clp:ForceNoAlign itself.
+build_args=(
+	--subset clr+libs+packs+host
+	--configuration "$configuration"
+	--arch "$arch"
+	/p:StabilizePackageVersion=true
+	/p:DotNetUseShippingVersions=true
+	"/p:DeterministicTimestamp=$tag_date"
+)
+build_env=
+if [ -n "${ROOTFS_DIR:-}" ]; then
+	build_args+=(--cross)
+	build_env="ROOTFS_DIR=$ROOTFS_DIR "
+fi
+build_args+=(${extra[@]+"${extra[@]}"})
+build_command="${build_env}./build.sh ${build_args[*]}"
+
+if [ "$skip_build" = 0 ]; then
+	command -v python3 >/dev/null || die "The build needs python3 on PATH"
+	command -v cmake >/dev/null || die "The build needs cmake on PATH"
+
+	echo "Building $described ($commit): $build_command"
+	start=$(date +%s)
+	# Its global.json is the one that counts, not one above the current directory
+	(cd "$repo" && ./build.sh "${build_args[@]}") || die "The runtime build failed"
+	elapsed=$(( $(date +%s) - start ))
+	printf 'Built in %02d:%02d:%02d\n' $((elapsed / 3600)) $((elapsed % 3600 / 60)) $((elapsed % 60))
+fi
+
+#
+# Lay out
+#
+shipping="$repo/artifacts/packages/$configuration/Shipping"
+# The version right after the name leaves out dotnet-runtime-symbols-*
+archive="$(ls -t "$shipping"/dotnet-runtime-[0-9]*-"$rid".tar.gz 2>/dev/null | head -n 1 || true)"
+[ -n "$archive" ] || die "No dotnet-runtime-*-$rid.tar.gz under artifacts/packages/$configuration/Shipping; build first"
+
+staging="$(mktemp -d "${TMPDIR:-/tmp}/sbox-dotnet-runtime.XXXXXX")"
+trap 'rm -rf "$staging"' EXIT
+tar -xzf "$archive" -C "$staging"
+
+frameworks=()
+for framework in "$staging"/shared/Microsoft.NETCore.App/*/; do
+	[ -d "$framework" ] && frameworks+=("$framework")
+done
+[ ${#frameworks[@]} -eq 1 ] || die "$(basename "$archive") should hold one Microsoft.NETCore.App"
+version="$(basename "${frameworks[0]}")"
+case "$version" in
+	*-*) echo "warning: Microsoft.NETCore.App $version is a prerelease version: apps targeting a release won't roll forward to it" >&2 ;;
+esac
+
+# What made this layout, for whoever finds it in game/bin/dotnet
+{
+	echo "dotnet/runtime $described"
+	echo "commit $commit"
+	echo "tag $tag"
+	if [ "$skip_checkout" = 1 ]; then
+		echo "patches ${#series[@]} (the commits on the tree as built)"
+	else
+		echo "patches ${#series[@]}"
+	fi
+	for entry in ${series[@]+"${series[@]}"}; do echo "  $entry"; done
+	echo "build $build_command"
+	echo "archive $(basename "$archive")"
+	echo "Microsoft.NETCore.App $version"
+} > "$staging/sbox-runtime.txt"
+
+items=(host shared dotnet LICENSE.txt ThirdPartyNotices.txt sbox-runtime.txt)
+for target in "${outputs[@]}"; do
+	# Replaced whole, so no other framework version is left beside this one; but only something that looks like a .NET root
+	if [ -e "$target" ]; then
+		for entry in "$target"/* "$target"/.[!.]*; do
+			[ -e "$entry" ] || [ -L "$entry" ] || continue
+			name="$(basename "$entry")"
+			case " ${items[*]} " in
+				*" $name "*) ;;
+				*) die "$target has $name, which isn't part of a .NET root; not replacing it" ;;
+			esac
+		done
+		rm -rf "$target"
+	fi
+
+	mkdir -p "$target"
+	for item in "${items[@]}"; do
+		if [ -e "$staging/$item" ]; then cp -pR "$staging/$item" "$target/"; fi
+	done
+	echo "Laid out Microsoft.NETCore.App $version in $target"
+done
