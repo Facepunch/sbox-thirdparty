@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 15:23:50 +0000
+Subject: sbox-satori: tick for every large object of 100 KB or more
+
+A large or pinned object was published to the allocated-bytes counters
+only once PACE_BUDGET (128 KB) of its kind had built up on the thread, so
+an object of 100-128 KB raised an allocation tick only every other time,
+and the tick that came reported a later object. The stock collector ticks
+for every such object as it is allocated, and tools rely on that: sbox's
+profiler pairs its clock with the runtime's through the tick of a 120 KB
+probe array, and charged allocation samples to the wrong scope when the
+tick did not come. An object at least as large as the tick distance is
+now published right away.
+---
+ src/coreclr/gc/satori/SatoriAllocator.cpp | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/coreclr/gc/satori/SatoriAllocator.cpp b/src/coreclr/gc/satori/SatoriAllocator.cpp
+index e38847c3fe1..24fe8ac4b86 100644
+--- a/src/coreclr/gc/satori/SatoriAllocator.cpp
++++ b/src/coreclr/gc/satori/SatoriAllocator.cpp
+@@ -858,7 +858,17 @@ void SatoriAllocator::OnLargeOrPinnedAllocated(SatoriAllocationContext* context,
+         t_unpublishedAllocatedBytes.large += size;
+     }
+ 
+-    PublishAllocatedBytesIfNeeded(context, kind, obj, size);
++    // An object as large as the distance between ticks is published right away, so that it raises a tick that reports it
++    // when it is allocated, as with the stock GC. Waiting for PACE_BUDGET of its kind would report only every other object
++    // of 100-128 KB, and the one that ticks later reports another object. Such objects are rare and costly anyway.
++    if (size >= Satori::ALLOCATION_TICK_BYTES)
++    {
++        PublishAllocatedBytes(context, kind, obj, size);
++    }
++    else
++    {
++        PublishAllocatedBytesIfNeeded(context, kind, obj, size);
++    }
+ }
+ 
+ // The current thread is terminating and its allocation context is about to be cleared.

@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 15:23:50 +0000
+Subject: sbox-satori: report generation sizes in GC.GetGCMemoryInfo
+
+GCMemoryInfo.GenerationInfo was all zeros. Generations 0-2 now report
+what they occupied after the last GC as their SizeAfterBytes, the same
+numbers GetLastGCGenerationSize gives. Sizes before a GC, fragmentation,
+and LOH and POH apart from their generations are not tracked, and stay 0.
+---
+ src/coreclr/gc/satori/SatoriGC.cpp | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/src/coreclr/gc/satori/SatoriGC.cpp b/src/coreclr/gc/satori/SatoriGC.cpp
+index 7377b407dd1..27b356a2f06 100644
+--- a/src/coreclr/gc/satori/SatoriGC.cpp
++++ b/src/coreclr/gc/satori/SatoriGC.cpp
+@@ -802,7 +802,20 @@ void SatoriGC::GetMemoryInfo(uint64_t* highMemLoadThresholdBytes, uint64_t* tota
+     *pauseTimePct = lastGcInfo->m_pausePercentage;
+     *isCompaction = lastGcInfo->m_compaction;
+     *isConcurrent = lastGcInfo->m_concurrent;
+-    *genInfoRaw = 0;
++
++    // Per generation (gen0, gen1, gen2, LOH, POH): size and fragmentation before the GC, and after it. (see GCHeap::GetMemoryInfo)
++    // What is known here is what generations 0-2 occupied after the last GC, reported as their sizes after it.
++    // Large and pinned objects live in the regions of their generations, so LOH and POH are not reported apart.
++    // Sizes before a GC and fragmentation are not tracked.
++    const int generationInfoCount = 5;
++    for (int i = 0; i < generationInfoCount; i++)
++    {
++        genInfoRaw[i * 4 + 0] = 0;
++        genInfoRaw[i * 4 + 1] = 0;
++        genInfoRaw[i * 4 + 2] = i <= 2 ? m_heap->Recycler()->GetOccupancy(i) : 0;
++        genInfoRaw[i * 4 + 3] = 0;
++    }
++
+     for (int i = 0; i < 2; i++)
+     {
+         // convert it to 100-ns units that TimeSpan needs.

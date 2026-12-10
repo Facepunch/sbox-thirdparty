@@ -1,0 +1,1147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 13:49:55 +0000
+Subject: sbox-satori: Satori edits to NativeAOT (needed for the clr build)
+
+Taken verbatim from VSadov/Satori main (b3f6bacda9) against its upstream
+base 86f11fbddc:
+
+  git diff 86f11fbddc b3f6bacda9 -- src/coreclr/nativeaot
+
+clrdefinitions.cmake defines FEATURE_SATORI_GC for every CoreCLR native
+component, NativeAOT's runtime included, and that runtime compiles the
+shared GC sources (gcinterface.ee.h gains pure virtuals such as
+IGCToCLREventSink::FireGCThreadLocalCollection). Without these edits the
+clr subset fails in nativeaot/Runtime/gctoclreventsink.cpp (C2259), and a
+NativeAOT runtime built with the Satori GC but stock glue would be
+inconsistent. The managed edits are to NativeAOT's own CoreLib and
+Runtime.Base, not to CoreCLR's System.Private.CoreLib. sbox does not use
+NativeAOT; these edits are built but not run.
+
+Applied on v11.0.1 with git apply; every hunk applied textually.
+---
+ .../Microsoft.NETCore.Native.Windows.targets  |  1 +
+ .../BuildIntegration/WindowsAPIs.txt          |  7 ++
+ .../src/System/Runtime/InternalCalls.cs       | 12 +--
+ .../src/System/Runtime/__Finalizer.cs         |  3 +-
+ src/coreclr/nativeaot/Runtime/CMakeLists.txt  | 89 ++++++++++++++-----
+ src/coreclr/nativeaot/Runtime/EHHelpers.cpp   | 10 +--
+ .../nativeaot/Runtime/FinalizerHelpers.cpp    | 31 ++++---
+ .../nativeaot/Runtime/Full/CMakeLists.txt     | 67 ++++++++------
+ src/coreclr/nativeaot/Runtime/GCHelpers.cpp   | 40 +++++++--
+ .../nativeaot/Runtime/GCMemoryHelpers.cpp     | 24 ++++-
+ .../nativeaot/Runtime/GCMemoryHelpers.inl     | 44 +++++++++
+ src/coreclr/nativeaot/Runtime/ObjectLayout.h  |  8 +-
+ .../nativeaot/Runtime/amd64/AsmMacros.inc     | 25 ++++++
+ .../Runtime/datadescriptor/CMakeLists.txt     | 48 +++++-----
+ .../eventpipe/gen-eventing-event-inc.lst      |  1 +
+ .../nativeaot/Runtime/eventtrace_bulktype.cpp |  4 +-
+ .../nativeaot/Runtime/eventtrace_gcheap.cpp   | 20 ++++-
+ src/coreclr/nativeaot/Runtime/gcenv.ee.cpp    | 81 ++++++++++++++++-
+ .../nativeaot/Runtime/gcheaputilities.h       |  4 +-
+ .../nativeaot/Runtime/gctoclreventsink.cpp    | 10 +++
+ .../nativeaot/Runtime/gctoclreventsink.h      |  5 +-
+ .../nativeaot/Runtime/inc/MethodTable.h       |  1 +
+ src/coreclr/nativeaot/Runtime/thread.cpp      |  3 +-
+ src/coreclr/nativeaot/Runtime/threadstore.cpp |  8 ++
+ .../Runtime/FrozenObjectHeapManager.cs        |  2 +
+ .../src/System/Runtime/RuntimeImports.cs      | 10 +--
+ 26 files changed, 429 insertions(+), 129 deletions(-)
+
+diff --git a/src/coreclr/nativeaot/BuildIntegration/Microsoft.NETCore.Native.Windows.targets b/src/coreclr/nativeaot/BuildIntegration/Microsoft.NETCore.Native.Windows.targets
+index 411ffa05f70..4559023d872 100644
+--- a/src/coreclr/nativeaot/BuildIntegration/Microsoft.NETCore.Native.Windows.targets
++++ b/src/coreclr/nativeaot/BuildIntegration/Microsoft.NETCore.Native.Windows.targets
+@@ -84,6 +84,7 @@ The .NET Foundation licenses this file to you under the MIT license.
+       <SdkNativeLibrary Include="user32.lib" />
+       <SdkNativeLibrary Include="version.lib" />
+       <SdkNativeLibrary Include="ws2_32.lib" />
++      <SdkNativeLibrary Include="Synchronization.lib" />
+     </ItemGroup>
+ 
+     <ItemGroup>
+diff --git a/src/coreclr/nativeaot/BuildIntegration/WindowsAPIs.txt b/src/coreclr/nativeaot/BuildIntegration/WindowsAPIs.txt
+index d1e23ac2b25..f874e84a805 100644
+--- a/src/coreclr/nativeaot/BuildIntegration/WindowsAPIs.txt
++++ b/src/coreclr/nativeaot/BuildIntegration/WindowsAPIs.txt
+@@ -2382,3 +2382,10 @@ ucrtbase!memset
+ ucrtbase!realloc
+ ucrtbase!wmemcpy_s
+ ucrtbase!wmemmove_s
++
++#
++# Synchronization.lib
++#
++Synchronization!WaitOnAddress
++Synchronization!WakeByAddressSingle
++Synchronization!WakeByAddressAll
+diff --git a/src/coreclr/nativeaot/Runtime.Base/src/System/Runtime/InternalCalls.cs b/src/coreclr/nativeaot/Runtime.Base/src/System/Runtime/InternalCalls.cs
+index 5ffff86ee20..3bdb86f3eff 100644
+--- a/src/coreclr/nativeaot/Runtime.Base/src/System/Runtime/InternalCalls.cs
++++ b/src/coreclr/nativeaot/Runtime.Base/src/System/Runtime/InternalCalls.cs
+@@ -45,15 +45,6 @@ internal static class InternalCalls
+         [DllImport(RuntimeLibrary)]
+         internal static extern void RhCollect(int generation, InternalGCCollectionMode mode, Interop.BOOL lowMemoryP = Interop.BOOL.FALSE);
+ 
+-        //
+-        // internalcalls for System.Runtime.__Finalizer.
+-        //
+-
+-        // Fetch next object which needs finalization or return null if we've reached the end of the list.
+-        [RuntimeImport(RuntimeLibrary, "RhpGetNextFinalizableObject")]
+-        [MethodImpl(MethodImplOptions.InternalCall)]
+-        internal static extern object RhpGetNextFinalizableObject();
+-
+         //
+         // internalcalls for System.Runtime.InteropServices.GCHandle.
+         //
+@@ -220,5 +211,8 @@ internal static extern unsafe IntPtr RhpCallPropagateExceptionCallback(
+         // Indicate that the current round of finalizations is complete.
+         [DllImport(RuntimeLibrary)]
+         internal static extern void RhpSignalFinalizationComplete(uint fCount, int observedFullGcCount);
++
++        [DllImport(RuntimeLibrary)]
++        internal static extern unsafe void RhpGetNextFinalizableObject(void* pResult);
+     }
+ }
+diff --git a/src/coreclr/nativeaot/Runtime.Base/src/System/Runtime/__Finalizer.cs b/src/coreclr/nativeaot/Runtime.Base/src/System/Runtime/__Finalizer.cs
+index 55fe125b82e..ae87f2d3717 100644
+--- a/src/coreclr/nativeaot/Runtime.Base/src/System/Runtime/__Finalizer.cs
++++ b/src/coreclr/nativeaot/Runtime.Base/src/System/Runtime/__Finalizer.cs
+@@ -52,9 +52,10 @@ private static unsafe uint DrainQueue()
+         {
+             uint finalizerCount = 0;
+             // Drain the queue of finalizable objects.
++            object? target = null;
+             while (true)
+             {
+-                object target = InternalCalls.RhpGetNextFinalizableObject();
++                InternalCalls.RhpGetNextFinalizableObject(Unsafe.AsPointer(ref target));
+                 if (target == null)
+                     return finalizerCount;
+ 
+diff --git a/src/coreclr/nativeaot/Runtime/CMakeLists.txt b/src/coreclr/nativeaot/Runtime/CMakeLists.txt
+index 1fab02de90e..68c8c6ebd5b 100644
+--- a/src/coreclr/nativeaot/Runtime/CMakeLists.txt
++++ b/src/coreclr/nativeaot/Runtime/CMakeLists.txt
+@@ -1,27 +1,30 @@
+ set(GC_DIR ../../gc)
+ 
++# TODO: VS Satori
++# Satori replaces the classic GC entirely. Its sources are part of
++# COMMON_RUNTIME_SOURCES below, so there is no separate wks/svr GC to build.
+ set(GC_WKS_SVR_SOURCES
+-    ${GC_DIR}/gc.cpp
+-    ${GC_DIR}/init.cpp
+-    ${GC_DIR}/no_gc.cpp
+-    ${GC_DIR}/finalization.cpp
+-    ${GC_DIR}/dynamic_tuning.cpp
+-    ${GC_DIR}/region_free_list.cpp
+-    ${GC_DIR}/region_allocator.cpp
+-    ${GC_DIR}/memory.cpp
+-    ${GC_DIR}/sweep.cpp
+-    ${GC_DIR}/collect.cpp
+-    ${GC_DIR}/diagnostics.cpp
+-    ${GC_DIR}/dynamic_heap_count.cpp
+-    ${GC_DIR}/card_table.cpp
+-    ${GC_DIR}/relocate_compact.cpp
+-    ${GC_DIR}/mark_phase.cpp
+-    ${GC_DIR}/background.cpp
+-    ${GC_DIR}/interface.cpp
+-    ${GC_DIR}/allocation.cpp
+-    ${GC_DIR}/plan_phase.cpp
+-    ${GC_DIR}/regions_segments.cpp
+-    ${GC_DIR}/gcee.cpp
++#    ${GC_DIR}/gc.cpp
++#    ${GC_DIR}/init.cpp
++#    ${GC_DIR}/no_gc.cpp
++#    ${GC_DIR}/finalization.cpp
++#    ${GC_DIR}/dynamic_tuning.cpp
++#    ${GC_DIR}/region_free_list.cpp
++#    ${GC_DIR}/region_allocator.cpp
++#    ${GC_DIR}/memory.cpp
++#    ${GC_DIR}/sweep.cpp
++#    ${GC_DIR}/collect.cpp
++#    ${GC_DIR}/diagnostics.cpp
++#    ${GC_DIR}/dynamic_heap_count.cpp
++#    ${GC_DIR}/card_table.cpp
++#    ${GC_DIR}/relocate_compact.cpp
++#    ${GC_DIR}/mark_phase.cpp
++#    ${GC_DIR}/background.cpp
++#    ${GC_DIR}/interface.cpp
++#    ${GC_DIR}/allocation.cpp
++#    ${GC_DIR}/plan_phase.cpp
++#    ${GC_DIR}/regions_segments.cpp
++#    ${GC_DIR}/gcee.cpp
+ )
+ 
+ set(COMMON_RUNTIME_SOURCES
+@@ -72,6 +75,25 @@ set(COMMON_RUNTIME_SOURCES
+     ${GC_DIR}/objecthandle.cpp
+     ${GC_DIR}/softwarewritewatch.cpp
+     ${CLR_SRC_NATIVE_DIR}/minipal/xoshiro128pp.c
++
++    ${GC_DIR}/satori/SatoriGC.cpp
++    ${GC_DIR}/satori/SatoriHandlePartitioner.cpp
++    ${GC_DIR}/satori/SatoriHeap.cpp
++    ${GC_DIR}/satori/SatoriPage.cpp
++    ${GC_DIR}/satori/SatoriObject.cpp
++    ${GC_DIR}/satori/SatoriRegion.cpp
++    ${GC_DIR}/satori/SatoriRegionQueue.cpp
++    ${GC_DIR}/satori/SatoriAllocator.cpp
++    ${GC_DIR}/satori/SatoriRecycler.cpp
++    ${GC_DIR}/satori/SatoriIncrementalRelocation.cpp
++    ${GC_DIR}/satori/SatoriFullGCNotification.cpp
++    ${GC_DIR}/satori/SatoriTrimmer.cpp
++    ${GC_DIR}/satori/SatoriFinalizationQueue.cpp
++    ${GC_DIR}/satori/SatoriAllocationContext.cpp
++    ${GC_DIR}/satori/SatoriUtil.cpp
++    ${GC_DIR}/satori/SatoriLock.cpp
++    ${GC_DIR}/satori/SatoriWorkList.cpp
++    ${GC_DIR}/satori/SatoriGate.cpp
+ )
+ 
+ if (CLR_CMAKE_TARGET_UNIX AND NOT CLR_CMAKE_TARGET_ARCH_WASM)
+@@ -136,7 +158,27 @@ if (WIN32)
+     ${GC_DIR}/handletable.inl
+     ${GC_DIR}/handletablepriv.h
+     ${GC_DIR}/objecthandle.h
+-    ${GC_DIR}/softwarewritewatch.h)
++    ${GC_DIR}/softwarewritewatch.h
++    ${GC_DIR}/satori/SatoriGC.h
++    ${GC_DIR}/satori/SatoriHeap.h
++    ${GC_DIR}/satori/SatoriPage.h
++    ${GC_DIR}/satori/SatoriRegion.h
++    ${GC_DIR}/satori/SatoriRegion.inl
++    ${GC_DIR}/satori/SatoriObject.h
++    ${GC_DIR}/satori/SatoriObject.inl
++    ${GC_DIR}/satori/SatoriQueue.h
++    ${GC_DIR}/satori/SatoriRegionQueue.h
++    ${GC_DIR}/satori/SatoriAllocator.h
++    ${GC_DIR}/satori/SatoriRecycler.h
++    ${GC_DIR}/satori/SatoriTrimmer.h
++    ${GC_DIR}/satori/SatoriFinalizationQueue.h
++    ${GC_DIR}/satori/SatoriWorkChunk.h
++    ${GC_DIR}/satori/SatoriWorkList.h
++    ${GC_DIR}/satori/SatoriAllocationContext.h
++    ${GC_DIR}/satori/SatoriUtil.h
++    ${GC_DIR}/satori/SatoriLock.h
++    ${GC_DIR}/satori/SatoriGate.h
++)
+ 
+   include_directories(windows)
+ 
+@@ -309,6 +351,9 @@ if (NOT CLR_CMAKE_TARGET_ARCH_WASM)
+   add_definitions(-DFEATURE_HIJACK)
+ endif()
+ 
++add_definitions(-DFEATURE_SATORI_GC)
++add_definitions(-DFEATURE_SATORI_EXTERNAL_OBJECTS)
++add_definitions(-DFEATURE_BASICFREEZE)
+ add_definitions(-DFEATURE_CONSERVATIVE_GC)
+ if(CLR_CMAKE_TARGET_ARCH_AMD64 OR CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_RISCV64 OR CLR_CMAKE_TARGET_ARCH_LOONGARCH64)
+   add_definitions(-DFEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP)
+diff --git a/src/coreclr/nativeaot/Runtime/EHHelpers.cpp b/src/coreclr/nativeaot/Runtime/EHHelpers.cpp
+index bad5b62eaa2..74f91c9ce8e 100644
+--- a/src/coreclr/nativeaot/Runtime/EHHelpers.cpp
++++ b/src/coreclr/nativeaot/Runtime/EHHelpers.cpp
+@@ -202,6 +202,9 @@ LONG WINAPI RhpVectoredExceptionHandler(PEXCEPTION_POINTERS pExPtrs);
+ FCDECL2(void, RhpThrowHwEx, int exceptionCode, TADDR faultingIP);
+ 
+ EXTERN_C CODE_LOCATION RhpAssignRefAVLocation;
++EXTERN_C CODE_LOCATION RhpAssignRefAVLocationNotHeap;
++EXTERN_C CODE_LOCATION RhpCheckedAssignRefAVLocation;
++
+ #if defined(HOST_X86)
+ EXTERN_C CODE_LOCATION RhpAssignRefEAXAVLocation;
+ EXTERN_C CODE_LOCATION RhpAssignRefECXAVLocation;
+@@ -220,17 +223,14 @@ EXTERN_C CODE_LOCATION RhpCheckedAssignRefEDIAVLocation;
+ EXTERN_C CODE_LOCATION RhpCheckedAssignRefEBPAVLocation;
+ #endif
+ 
+-#if defined(HOST_ARM64) && !defined(LSE_INSTRUCTIONS_ENABLED_BY_DEFAULT)
+-EXTERN_C CODE_LOCATION RhpCheckedLockCmpXchgAVLocation2;
+-EXTERN_C CODE_LOCATION RhpCheckedXchgAVLocation2;
+-#endif
+-
+ static bool InWriteBarrierHelper(uintptr_t faultingIP)
+ {
+ #ifndef FEATURE_PORTABLE_HELPERS
+     static uintptr_t writeBarrierAVLocations[] =
+     {
+         (uintptr_t)&RhpAssignRefAVLocation,
++        (uintptr_t)&RhpAssignRefAVLocationNotHeap,
++        (uintptr_t)&RhpCheckedAssignRefAVLocation,
+ #if defined(HOST_X86)
+         (uintptr_t)&RhpAssignRefEAXAVLocation,
+         (uintptr_t)&RhpAssignRefECXAVLocation,
+diff --git a/src/coreclr/nativeaot/Runtime/FinalizerHelpers.cpp b/src/coreclr/nativeaot/Runtime/FinalizerHelpers.cpp
+index ed25a700b89..2e8512a9cec 100644
+--- a/src/coreclr/nativeaot/Runtime/FinalizerHelpers.cpp
++++ b/src/coreclr/nativeaot/Runtime/FinalizerHelpers.cpp
+@@ -239,29 +239,34 @@ EXTERN_C UInt32_BOOL QCALLTYPE RhpWaitForFinalizerRequest()
+ //
+ 
+ // Fetch next object which needs finalization or return null if we've reached the end of the list.
+-FCIMPL0(OBJECTREF, RhpGetNextFinalizableObject)
++EXTERN_C void QCALLTYPE RhpGetNextFinalizableObject(Object** pResult)
+ {
++    Thread* pThread = ThreadStore::GetCurrentThread();
++    pThread->DeferTransitionFrame();
++    pThread->DisablePreemptiveMode();
++
+     while (true)
+     {
+         // Get the next finalizable object. If we get back NULL we've reached the end of the list.
+         OBJECTREF refNext = GCHeapUtilities::GetGCHeap()->GetNextFinalizable();
+-        if (refNext == NULL)
+-            return NULL;
+-
+-        // The queue may contain objects which have been marked as finalized already (via GC.SuppressFinalize()
+-        // for instance). Skip finalization for these but reset the flag so that the object can be put back on
+-        // the list with RegisterForFinalization().
+-        if (refNext->GetHeader()->GetBits() & BIT_SBLK_FINALIZER_RUN)
++        if (refNext != NULL)
+         {
+-            refNext->GetHeader()->ClrBit(BIT_SBLK_FINALIZER_RUN);
+-            continue;
++            // The queue may contain objects which have been marked as finalized already (via GC.SuppressFinalize()
++            // for instance). Skip finalization for these but reset the flag so that the object can be put back on
++            // the list with RegisterForFinalization().
++            if (refNext->GetHeader()->GetBits() & BIT_SBLK_FINALIZER_RUN)
++            {
++                refNext->GetHeader()->ClrBit(BIT_SBLK_FINALIZER_RUN);
++                continue;
++            }
+         }
+ 
+-        // We've found the first finalizable object, return it to the caller.
+-        return refNext;
++        *pResult = refNext;
++        break;
+     }
++
++    pThread->EnablePreemptiveMode();
+ }
+-FCIMPLEND
+ 
+ FCIMPL0(FC_BOOL_RET, RhpCurrentThreadIsFinalizerThread)
+ {
+diff --git a/src/coreclr/nativeaot/Runtime/Full/CMakeLists.txt b/src/coreclr/nativeaot/Runtime/Full/CMakeLists.txt
+index 3027982f05a..a1bd7ce95c8 100644
+--- a/src/coreclr/nativeaot/Runtime/Full/CMakeLists.txt
++++ b/src/coreclr/nativeaot/Runtime/Full/CMakeLists.txt
+@@ -65,51 +65,55 @@ if(NATIVEAOT_PRIVATE_LIBUNWIND_SOURCES)
+     GENERATED TRUE)
+ endif()
+ 
+-add_library(Runtime.GC.Workstation OBJECT ${GC_WKS_SVR_SOURCES})
+-if(FEATURE_PERFTRACING)
+-  add_dependencies(Runtime.GC.Workstation aot_eventing_headers)
+-endif()
+-set_target_properties(Runtime.GC.Workstation PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
+-
+-add_library(Runtime.GC.Server OBJECT ${GC_WKS_SVR_SOURCES})
+-if(FEATURE_PERFTRACING)
+-  add_dependencies(Runtime.GC.Server aot_eventing_headers)
+-endif()
+-target_compile_definitions(Runtime.GC.Server PRIVATE FEATURE_SVR_GC SERVER_GC)
+-set_target_properties(Runtime.GC.Server PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
+-
+-if (CLR_CMAKE_TARGET_WIN32)
+-  # Embed debug info in the object files (/Z7) rather than referencing an external
+-  # compiler PDB. CMake does not assign a compile PDB to OBJECT libraries, so the
+-  # objects archived into Runtime.WorkstationGC/Runtime.ServerGC would otherwise
+-  # reference a vc140.pdb that is absent when these static libs are statically
+-  # linked by the AOT compiler publish projects, producing LNK4099.
+-  set_target_properties(Runtime.GC.Workstation PROPERTIES MSVC_DEBUG_INFORMATION_FORMAT Embedded)
+-  set_target_properties(Runtime.GC.Server PROPERTIES MSVC_DEBUG_INFORMATION_FORMAT Embedded)
+-endif (CLR_CMAKE_TARGET_WIN32)
++# TODO: VS Satori
++# Satori is a functional replacement for the classic GC and its sources are part of
++# COMMON_RUNTIME_SOURCES, so GC_WKS_SVR_SOURCES is empty and these object libraries
++# have nothing to build. Kept (commented) so both GCs can be built side by side later.
++# The GC data descriptors reflect classic gc_heap internals (gcpriv.h) and likewise
++# cannot be built against Satori.
++#
++# add_library(Runtime.GC.Workstation OBJECT ${GC_WKS_SVR_SOURCES})
++# if(FEATURE_PERFTRACING)
++#   add_dependencies(Runtime.GC.Workstation aot_eventing_headers)
++# endif()
++# set_target_properties(Runtime.GC.Workstation PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
++#
++# add_library(Runtime.GC.Server OBJECT ${GC_WKS_SVR_SOURCES})
++# if(FEATURE_PERFTRACING)
++#   add_dependencies(Runtime.GC.Server aot_eventing_headers)
++# endif()
++# target_compile_definitions(Runtime.GC.Server PRIVATE FEATURE_SVR_GC SERVER_GC)
++# set_target_properties(Runtime.GC.Server PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
++#
++# if (CLR_CMAKE_TARGET_WIN32)
++#   # Embed debug info in the object files (/Z7) rather than referencing an external
++#   # compiler PDB. CMake does not assign a compile PDB to OBJECT libraries, so the
++#   # objects archived into Runtime.WorkstationGC/Runtime.ServerGC would otherwise
++#   # reference a vc140.pdb that is absent when these static libs are statically
++#   # linked by the AOT compiler publish projects, producing LNK4099.
++#   set_target_properties(Runtime.GC.Workstation PROPERTIES MSVC_DEBUG_INFORMATION_FORMAT Embedded)
++#   set_target_properties(Runtime.GC.Server PROPERTIES MSVC_DEBUG_INFORMATION_FORMAT Embedded)
++# endif (CLR_CMAKE_TARGET_WIN32)
+ 
+ add_library(Runtime.WorkstationGC STATIC
+     ${COMMON_RUNTIME_SOURCES}
+     ${FULL_RUNTIME_SOURCES}
+     ${NATIVEAOT_PRIVATE_LIBUNWIND_OBJECT}
+-    ${RUNTIME_ARCH_ASM_OBJECTS}
+-    $<TARGET_OBJECTS:Runtime.GC.Workstation>)
++    ${RUNTIME_ARCH_ASM_OBJECTS})
+ if(FEATURE_PERFTRACING)
+   add_dependencies(Runtime.WorkstationGC aot_eventing_headers)
+ endif()
+-target_link_libraries(Runtime.WorkstationGC PRIVATE aotminipal nativeaot_cdac_contract_descriptor nativeaot_gc_wks_descriptor)
++target_link_libraries(Runtime.WorkstationGC PRIVATE aotminipal nativeaot_cdac_contract_descriptor)
+ 
+ add_library(Runtime.ServerGC STATIC
+     ${COMMON_RUNTIME_SOURCES}
+     ${FULL_RUNTIME_SOURCES}
+     ${NATIVEAOT_PRIVATE_LIBUNWIND_OBJECT}
+-    ${RUNTIME_ARCH_ASM_OBJECTS}
+-    $<TARGET_OBJECTS:Runtime.GC.Workstation>
+-    $<TARGET_OBJECTS:Runtime.GC.Server>)
++    ${RUNTIME_ARCH_ASM_OBJECTS})
+ if(FEATURE_PERFTRACING)
+   add_dependencies(Runtime.ServerGC aot_eventing_headers)
+ endif()
+-target_link_libraries(Runtime.ServerGC PRIVATE aotminipal nativeaot_cdac_contract_descriptor nativeaot_gc_wks_descriptor nativeaot_gc_svr_descriptor)
++target_link_libraries(Runtime.ServerGC PRIVATE aotminipal nativeaot_cdac_contract_descriptor)
+ add_library(standalonegc-disabled STATIC ${STANDALONEGC_DISABLED_SOURCES})
+ if(FEATURE_PERFTRACING)
+   add_dependencies(standalonegc-disabled aot_eventing_headers)
+@@ -131,6 +135,11 @@ if (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
+ endif (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
+ 
+ target_compile_definitions(Runtime.ServerGC PRIVATE FEATURE_SVR_GC)
++# Satori uses the same collector in both libraries. Match CoreCLR's Apple-mobile
++# configuration so the workstation library does not report unsupported server GC.
++if (NOT CLR_CMAKE_TARGET_APPLE_MOBILE)
++  target_compile_definitions(Runtime.WorkstationGC PRIVATE FEATURE_SVR_GC)
++endif()
+ 
+ if (CLR_CMAKE_TARGET_WIN32)
+   set_target_properties(aotminipal PROPERTIES
+diff --git a/src/coreclr/nativeaot/Runtime/GCHelpers.cpp b/src/coreclr/nativeaot/Runtime/GCHelpers.cpp
+index a9bee04d242..0a31bd510bc 100644
+--- a/src/coreclr/nativeaot/Runtime/GCHelpers.cpp
++++ b/src/coreclr/nativeaot/Runtime/GCHelpers.cpp
+@@ -28,6 +28,10 @@
+ 
+ #include "gcdesc.h"
+ 
++#if FEATURE_SATORI_GC
++#include "../../gc/satori/SatoriObject.h"
++#endif
++
+ #ifdef FEATURE_EVENT_TRACE
+    #include "clretwallmain.h"
+ #else // FEATURE_EVENT_TRACE
+@@ -64,6 +68,9 @@ bool InitializeGC()
+     g_heap_type = GC_HEAP_WKS;
+ #endif
+ 
++    //TODO: Satori
++    g_heap_type = GC_HEAP_SATORI;
++
+     if (g_pRhConfig->GetgcConservative())
+     {
+         GetRuntimeInstance()->EnableConservativeStackReporting();
+@@ -304,25 +311,23 @@ FCIMPL0(FC_BOOL_RET, RhCancelFullGCNotification)
+ }
+ FCIMPLEND
+ 
+-FCIMPL1(int32_t, RhWaitForFullGCApproach, int32_t millisecondsTimeout)
++// This must be called via p/invoke rather than RuntimeImport since it blocks in preemptive mode
++// and needs a transition frame so the GC can walk the waiting thread's stack.
++EXTERN_C int32_t QCALLTYPE RhWaitForFullGCApproach(int32_t millisecondsTimeout)
+ {
+     ASSERT(millisecondsTimeout >= -1);
+-    ASSERT(ThreadStore::GetCurrentThread()->IsCurrentThreadInCooperativeMode());
++    ASSERT(!ThreadStore::GetCurrentThread()->IsCurrentThreadInCooperativeMode());
+ 
+-    int timeout = millisecondsTimeout == -1 ? INFINITE : millisecondsTimeout;
+     return GCHeapUtilities::GetGCHeap()->WaitForFullGCApproach(millisecondsTimeout);
+ }
+-FCIMPLEND
+ 
+-FCIMPL1(int32_t, RhWaitForFullGCComplete, int32_t millisecondsTimeout)
++EXTERN_C int32_t QCALLTYPE RhWaitForFullGCComplete(int32_t millisecondsTimeout)
+ {
+     ASSERT(millisecondsTimeout >= -1);
+-    ASSERT(ThreadStore::GetCurrentThread()->IsCurrentThreadInCooperativeMode());
++    ASSERT(!ThreadStore::GetCurrentThread()->IsCurrentThreadInCooperativeMode());
+ 
+-    int timeout = millisecondsTimeout == -1 ? INFINITE : millisecondsTimeout;
+     return GCHeapUtilities::GetGCHeap()->WaitForFullGCComplete(millisecondsTimeout);
+ }
+-FCIMPLEND
+ 
+ FCIMPL0(int64_t, RhGetGCSegmentSize)
+ {
+@@ -410,6 +415,9 @@ MethodTable* GetLastAllocEEType()
+ 
+ FCIMPL0(int64_t, RhGetTotalAllocatedBytes)
+ {
++#if FEATURE_SATORI_GC
++    return GCHeapUtilities::GetGCHeap()->GetTotalAllocatedBytes();
++#else
+     uint64_t allocated_bytes = GCHeapUtilities::GetGCHeap()->GetTotalAllocatedBytes() - Thread::GetDeadThreadsNonAllocBytes();
+ 
+     // highest reported allocated_bytes. We do not want to report a value less than that even if unused_bytes has increased.
+@@ -426,6 +434,7 @@ FCIMPL0(int64_t, RhGetTotalAllocatedBytes)
+     }
+ 
+     return current_high;
++#endif
+ }
+ FCIMPLEND
+ 
+@@ -461,6 +470,16 @@ EXTERN_C void QCALLTYPE RhEnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWo
+ 
+ EXTERN_C int64_t QCALLTYPE RhGetTotalAllocatedBytesPrecise()
+ {
++#if FEATURE_SATORI_GC
++    Thread* pThread = ThreadStore::GetCurrentThread();
++    pThread->DeferTransitionFrame();
++    pThread->DisablePreemptiveMode();
++
++    int64_t allocated = GCHeapUtilities::GetGCHeap()->GetTotalAllocatedBytesPrecise();
++
++    pThread->EnablePreemptiveMode();
++    return allocated;
++#else
+     int64_t allocated;
+ 
+     // We need to suspend/restart the EE to get each thread's
+@@ -480,6 +499,7 @@ EXTERN_C int64_t QCALLTYPE RhGetTotalAllocatedBytesPrecise()
+     GCToEEInterface::RestartEE(true);
+ 
+     return allocated;
++#endif
+ }
+ 
+ void FireAllocationSampled(GC_ALLOC_FLAGS flags, size_t size, size_t samplingBudgetOffset, Object* orObject)
+@@ -632,7 +652,11 @@ static Object* GcAllocInternal(MethodTable* pEEType, uint32_t uFlags, uintptr_t
+     // combined_limit=alloc_limit.
+     pEEAllocContext->UpdateCombinedLimit(isRandomizedSamplingEnabled);
+ 
++#if FEATURE_SATORI_GC
++    if (((SatoriObject*)pObject)->IsUnfinished())
++#else
+     if (uFlags & GC_ALLOC_USER_OLD_HEAP)
++#endif
+         GCHeapUtilities::GetGCHeap()->PublishObject((uint8_t*)pObject);
+ 
+ #ifdef _DEBUG
+diff --git a/src/coreclr/nativeaot/Runtime/GCMemoryHelpers.cpp b/src/coreclr/nativeaot/Runtime/GCMemoryHelpers.cpp
+index 64401560751..8ccd76fa8b5 100644
+--- a/src/coreclr/nativeaot/Runtime/GCMemoryHelpers.cpp
++++ b/src/coreclr/nativeaot/Runtime/GCMemoryHelpers.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "common.h"
+ #include "gcenv.h"
++#include "gcheaputilities.h"
+ #include "PalLimitedContext.h"
+ #include "CommonMacros.inl"
+ #include "GCMemoryHelpers.inl"
+@@ -47,9 +48,25 @@ FCIMPL3(void, RhBulkMoveWithWriteBarrier, uint8_t* pDest, uint8_t* pSrc, size_t
+     if (cbDest == 0 || pDest == pSrc)
+         return;
+ 
+-    const bool notInHeap = pDest < g_lowest_address || pDest >= g_highest_address;
++    const bool inHeap = IsPossiblyInHeap(pDest);
+ 
+-    if (!notInHeap)
++#ifdef FEATURE_SATORI_GC
++    if (inHeap)
++    {
++        GCHeapUtilities::GetGCHeap()->BulkMoveWithWriteBarrier(pDest, pSrc, cbDest);
++        return;
++    }
++
++    // The destination is not in the heap - most likely the stack.
++    // Nothing can be published this way, so there is no need for escape tracking,
++    // ordering or cards. Just copy.
++    // NB: the source may still be shared, so the copy must not tear references.
++    if (pDest <= pSrc || pSrc + cbDest <= pDest)
++        InlineForwardGCSafeCopy(pDest, pSrc, cbDest);
++    else
++        InlineBackwardGCSafeCopy(pDest, pSrc, cbDest);
++#else
++    if (inHeap)
+     {
+         // It is possible that the bulk write is publishing object references accessible so far only
+         // by the current thread to shared memory.
+@@ -63,9 +80,10 @@ FCIMPL3(void, RhBulkMoveWithWriteBarrier, uint8_t* pDest, uint8_t* pSrc, size_t
+     else
+         InlineBackwardGCSafeCopy(pDest, pSrc, cbDest);
+ 
+-    if (!notInHeap)
++    if (inHeap)
+     {
+         InlinedBulkWriteBarrier(pDest, cbDest);
+     }
++#endif //FEATURE_SATORI_GC
+ }
+ FCIMPLEND
+diff --git a/src/coreclr/nativeaot/Runtime/GCMemoryHelpers.inl b/src/coreclr/nativeaot/Runtime/GCMemoryHelpers.inl
+index 033b83c738c..396d74953d2 100644
+--- a/src/coreclr/nativeaot/Runtime/GCMemoryHelpers.inl
++++ b/src/coreclr/nativeaot/Runtime/GCMemoryHelpers.inl
+@@ -2,6 +2,7 @@
+ // The .NET Foundation licenses this file to you under the MIT license.
+ 
+ #include "volatile.h"
++#include "../../inc/satoriconstants.h"
+ 
+ //
+ // Unmanaged GC memory helpers
+@@ -21,6 +22,41 @@ extern "C" unsigned char* g_ephemeral_low;
+ extern "C" unsigned char* g_ephemeral_high;
+ extern "C" unsigned char* g_lowest_address;
+ extern "C" unsigned char* g_highest_address;
++#if FEATURE_SATORI_GC
++// Satori publishes its page byte map in this cell.
++extern "C" uint32_t* g_card_bundle_table;
++#endif
++
++// Checks if the address may belong to the GC heap, without calling into the GC.
++//
++// "false" reliably means "not in the heap", "true" may be a false positive.
++// NB: the two implementations differ in precision.
++//     The segmented check is a [lowest, highest) range test - the range may contain
++//     gaps that do not belong to the heap.
++//     The Satori check is an exact page map lookup - Satori pages are reservation
++//     units that are never shared with native/stack allocations.
++FORCEINLINE bool IsPossiblyInHeap(void* address)
++{
++#if FEATURE_SATORI_GC
++    // Satori uses g_card_bundle_table to publish the page byte map - the same map that
++    // the write barriers use to check if a location is in the heap.
++    // (see: SatoriHeap::IsInHeap and the "check if dst is in heap" parts of the barriers)
++
++    // one byte per page (1Gb), nonzero if the page is a part of the heap.
++    // NB: the map is a fixed-size array inside the heap instance. Satori publishes it
++    //     once, at init, and never moves or reallocates it, thus an ordinary read.
++    //     (the later StompResize only re-publishes the highest address)
++    uint8_t* pageByteMap = (uint8_t*)g_card_bundle_table;
++    size_t mapIndex = (size_t)address >> SATORI_PAGE_BITS;
++#ifdef TARGET_ARM64
++    // Only the lookup drops native pointer tags; callers retain the original pointer.
++    mapIndex &= (size_t(1) << SATORI_PAGE_MAP_BITS) - 1;
++#endif
++    return pageByteMap[mapIndex] != 0;
++#else
++    return (uint8_t*)address >= g_lowest_address && (uint8_t*)address < g_highest_address;
++#endif
++}
+ 
+ #if defined(HOST_64BIT)
+ static const int card_byte_shift = 11;
+@@ -170,6 +206,7 @@ extern "C" {
+ }
+ static const uint32_t INVALIDGCVALUE = 0xcccccccd;
+ 
++#if !FEATURE_SATORI_GC
+ FORCEINLINE void InlineWriteBarrier(void * dst, void * ref)
+ {
+     ASSERT(((uint8_t*)dst >= g_lowest_address) && ((uint8_t*)dst < g_highest_address))
+@@ -183,6 +220,7 @@ FORCEINLINE void InlineWriteBarrier(void * dst, void * ref)
+             *pCardByte = 0xFF;
+     }
+ }
++#endif  //!FEATURE_SATORI_GC
+ 
+ #ifdef FEATURE_MANUALLY_MANAGED_CARD_BUNDLES
+ extern "C" uint32_t* g_card_bundle_table;
+@@ -216,6 +254,7 @@ inline static void SoftwareWriteWatchSetDirtyRegion(void* address, size_t length
+ }
+ #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
+ 
++#if !FEATURE_SATORI_GC
+ FORCEINLINE void InlineCheckedWriteBarrier(void * dst, void * ref)
+ {
+     // if the dst is outside of the heap (unboxed value classes) then we
+@@ -225,9 +264,14 @@ FORCEINLINE void InlineCheckedWriteBarrier(void * dst, void * ref)
+ 
+     InlineWriteBarrier(dst, ref);
+ }
++#endif  //!FEATURE_SATORI_GC
+ 
+ FORCEINLINE void InlinedBulkWriteBarrier(void* pMemStart, size_t cbMemSize)
+ {
++#if FEATURE_SATORI_GC
++    ASSERT(!"InlinedBulkWriteBarrier, should use GC helper instead.");
++#endif
++
+     // Caller is expected to check whether the writes were even into the heap
+     ASSERT(cbMemSize >= sizeof(uintptr_t));
+     ASSERT((pMemStart >= g_lowest_address) && (pMemStart < g_highest_address));
+diff --git a/src/coreclr/nativeaot/Runtime/ObjectLayout.h b/src/coreclr/nativeaot/Runtime/ObjectLayout.h
+index 4c477272a72..adfd236e103 100644
+--- a/src/coreclr/nativeaot/Runtime/ObjectLayout.h
++++ b/src/coreclr/nativeaot/Runtime/ObjectLayout.h
+@@ -44,12 +44,18 @@ class Object
+ public:
+     MethodTable * GetMethodTable() const
+         { return m_pEEType; }
+-    MethodTable * GetGCSafeMethodTable() const
++    MethodTable* GetGCSafeMethodTable() const
++#if !defined(FEATURE_SATORI_GC) || defined(FEATURE_JAVAMARSHAL)
+ #ifdef TARGET_64BIT
+         { return dac_cast<PTR_EEType>((dac_cast<TADDR>(m_pEEType)) & ~((uintptr_t)7)); }
+ #else
+         { return dac_cast<PTR_EEType>((dac_cast<TADDR>(m_pEEType)) & ~((uintptr_t)3)); }
+ #endif
++#else
++        // Satori does not mess up MT pointers.
++        { return GetMethodTable(); }
++#endif
++
+     ObjHeader * GetHeader() { return dac_cast<DPTR(ObjHeader)>(dac_cast<TADDR>(this) - SYNC_BLOCK_SKEW); }
+ #ifndef DACCESS_COMPILE
+     void SetMethodTable(MethodTable * pEEType)
+diff --git a/src/coreclr/nativeaot/Runtime/amd64/AsmMacros.inc b/src/coreclr/nativeaot/Runtime/amd64/AsmMacros.inc
+index 41b05098f86..cbb34e14c3b 100644
+--- a/src/coreclr/nativeaot/Runtime/amd64/AsmMacros.inc
++++ b/src/coreclr/nativeaot/Runtime/amd64/AsmMacros.inc
+@@ -146,6 +146,30 @@ Section ends
+ 
+         endm
+ 
++;
++; Hot leaf helpers (allocation and write barriers) start on a cache line boundary, in a 64-byte aligned
++; part of .text. Otherwise their placement depends on the size of all the code that is linked before them,
++; and a short helper that straddles two cache lines runs measurably slower.
++;
++LEAF_ENTRY_ALIGN64 macro Name
++
++_TEXT$HOT segment align(64) 'CODE'
++
++        align   64
++
++        public  Name
++Name    proc
++
++        endm
++
++LEAF_END_ALIGN64 macro Name
++
++Name    endp
++
++_TEXT$HOT ends
++
++        endm
++
+ LEAF_END_MARKED macro Name, section
+         public Name&_End
+ Name&_End label qword
+@@ -408,4 +432,5 @@ endif
+ 
+ ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
+ EXTERN g_write_watch_table  : QWORD
++EXTERN g_sw_ww_enabled_for_gc_heap  : BYTE
+ endif
+diff --git a/src/coreclr/nativeaot/Runtime/datadescriptor/CMakeLists.txt b/src/coreclr/nativeaot/Runtime/datadescriptor/CMakeLists.txt
+index ac1a741eeb9..66d101b3363 100644
+--- a/src/coreclr/nativeaot/Runtime/datadescriptor/CMakeLists.txt
++++ b/src/coreclr/nativeaot/Runtime/datadescriptor/CMakeLists.txt
+@@ -31,25 +31,29 @@ generate_data_descriptors(
+ 
+ # GC contract descriptors (workstation + server).
+ # The GC has its own data descriptor exposed as a sub-descriptor via gc_descriptor in GcDacVars.
+-set(GC_DESCRIPTOR_DIR "${CLR_DIR}/gc/datadescriptor")
+-
+-add_library(nativeaot_gc_wks_descriptor_interface INTERFACE)
+-target_include_directories(nativeaot_gc_wks_descriptor_interface INTERFACE
+-    ${GC_DESCRIPTOR_DIR})
+-target_link_libraries(nativeaot_gc_wks_descriptor_interface INTERFACE nativeaot_runtime_includes)
+-add_dependencies(nativeaot_gc_wks_descriptor_interface aot_eventing_headers)
+-generate_data_descriptors(
+-    LIBRARY_NAME nativeaot_gc_wks_descriptor
+-    CONTRACT_NAME "GCContractDescriptorWKS"
+-    INTERFACE_TARGET nativeaot_gc_wks_descriptor_interface)
+-
+-add_library(nativeaot_gc_svr_descriptor_interface INTERFACE)
+-target_include_directories(nativeaot_gc_svr_descriptor_interface INTERFACE
+-    ${GC_DESCRIPTOR_DIR})
+-target_link_libraries(nativeaot_gc_svr_descriptor_interface INTERFACE nativeaot_runtime_includes)
+-add_dependencies(nativeaot_gc_svr_descriptor_interface aot_eventing_headers)
+-target_compile_definitions(nativeaot_gc_svr_descriptor_interface INTERFACE -DSERVER_GC)
+-generate_data_descriptors(
+-    LIBRARY_NAME nativeaot_gc_svr_descriptor
+-    CONTRACT_NAME "GCContractDescriptorSVR"
+-    INTERFACE_TARGET nativeaot_gc_svr_descriptor_interface)
++#
++# TODO: VS Satori
++# gc/datadescriptor/datadescriptor.h reflects classic gc_heap internals (gcimpl.h/gcpriv.h),
++# which Satori does not have. Disabled until the classic GC can be built alongside Satori.
++# set(GC_DESCRIPTOR_DIR "${CLR_DIR}/gc/datadescriptor")
++#
++# add_library(nativeaot_gc_wks_descriptor_interface INTERFACE)
++# target_include_directories(nativeaot_gc_wks_descriptor_interface INTERFACE
++#     ${GC_DESCRIPTOR_DIR})
++# target_link_libraries(nativeaot_gc_wks_descriptor_interface INTERFACE nativeaot_runtime_includes)
++# add_dependencies(nativeaot_gc_wks_descriptor_interface aot_eventing_headers)
++# generate_data_descriptors(
++#     LIBRARY_NAME nativeaot_gc_wks_descriptor
++#     CONTRACT_NAME "GCContractDescriptorWKS"
++#     INTERFACE_TARGET nativeaot_gc_wks_descriptor_interface)
++#
++# add_library(nativeaot_gc_svr_descriptor_interface INTERFACE)
++# target_include_directories(nativeaot_gc_svr_descriptor_interface INTERFACE
++#     ${GC_DESCRIPTOR_DIR})
++# target_link_libraries(nativeaot_gc_svr_descriptor_interface INTERFACE nativeaot_runtime_includes)
++# add_dependencies(nativeaot_gc_svr_descriptor_interface aot_eventing_headers)
++# target_compile_definitions(nativeaot_gc_svr_descriptor_interface INTERFACE -DSERVER_GC)
++# generate_data_descriptors(
++#     LIBRARY_NAME nativeaot_gc_svr_descriptor
++#     CONTRACT_NAME "GCContractDescriptorSVR"
++#     INTERFACE_TARGET nativeaot_gc_svr_descriptor_interface)
+diff --git a/src/coreclr/nativeaot/Runtime/eventpipe/gen-eventing-event-inc.lst b/src/coreclr/nativeaot/Runtime/eventpipe/gen-eventing-event-inc.lst
+index 6047675921f..810af46ffa0 100644
+--- a/src/coreclr/nativeaot/Runtime/eventpipe/gen-eventing-event-inc.lst
++++ b/src/coreclr/nativeaot/Runtime/eventpipe/gen-eventing-event-inc.lst
+@@ -78,6 +78,7 @@ GCStart_V2
+ GCSuspendEEBegin_V1
+ GCSuspendEEEnd_V1
+ GCTerminateConcurrentThread_V1
++GCThreadLocalCollection
+ GCTriggered
+ GenAwareBegin
+ GenAwareEnd
+diff --git a/src/coreclr/nativeaot/Runtime/eventtrace_bulktype.cpp b/src/coreclr/nativeaot/Runtime/eventtrace_bulktype.cpp
+index 31d0d43aadb..a96332f58d1 100644
+--- a/src/coreclr/nativeaot/Runtime/eventtrace_bulktype.cpp
++++ b/src/coreclr/nativeaot/Runtime/eventtrace_bulktype.cpp
+@@ -283,7 +283,7 @@ int BulkTypeEventLogger::LogSingleType(MethodTable * pEEType)
+     // Determine this MethodTable's module.
+     RuntimeInstance * pRuntimeInstance = GetRuntimeInstance();
+ 
+-    // EEType for GC statics are not fully populated and they do not have a valid TypeManager. We will identify them by checking for `ElementType_Unknown`.
++    // Data-only EETypes, including GC statics and async continuations, get their TypeManager from their base type.
+     ULONGLONG osModuleHandle = 0;
+     if (pEEType->GetElementType() != ElementType_Unknown)
+     {
+@@ -292,7 +292,7 @@ int BulkTypeEventLogger::LogSingleType(MethodTable * pEEType)
+     else
+     {
+         MethodTable * pBaseEEType = pEEType->GetNonArrayBaseType();
+-        _ASSERTE(pBaseEEType->GetNonArrayBaseType() == NULL);
++        _ASSERTE(pBaseEEType != nullptr);
+         osModuleHandle = (ULONGLONG) pBaseEEType->GetTypeManagerPtr()->AsTypeManager()->GetOsModuleHandle();
+     }
+ 
+diff --git a/src/coreclr/nativeaot/Runtime/eventtrace_gcheap.cpp b/src/coreclr/nativeaot/Runtime/eventtrace_gcheap.cpp
+index 0717983d3fc..f671a548efe 100644
+--- a/src/coreclr/nativeaot/Runtime/eventtrace_gcheap.cpp
++++ b/src/coreclr/nativeaot/Runtime/eventtrace_gcheap.cpp
+@@ -25,6 +25,11 @@
+ #include "eventtracepriv.h"
+ #include "profheapwalkhelper.h"
+ 
++#ifdef FEATURE_SATORI_GC
++#include "../../inc/forcedgcholder.h"
++bool s_forcedGCInProgress = false;
++#endif // FEATURE_SATORI_GC
++
+ /****************************************************************************/
+ /* Methods that are called from the runtime */
+ /****************************************************************************/
+@@ -35,14 +40,22 @@
+ 
+ BOOL ETW::GCLog::ShouldWalkHeapObjectsForEtw()
+ {
+-    return RUNTIME_PROVIDER_CATEGORY_ENABLED(
++    return
++#ifdef FEATURE_SATORI_GC
++        s_forcedGCInProgress &&
++#endif // FEATURE_SATORI_GC
++        RUNTIME_PROVIDER_CATEGORY_ENABLED(
+             TRACE_LEVEL_INFORMATION,
+             CLR_GCHEAPDUMP_KEYWORD);
+ }
+ 
+ BOOL ETW::GCLog::ShouldWalkHeapRootsForEtw()
+ {
+-    return RUNTIME_PROVIDER_CATEGORY_ENABLED(
++    return
++#ifdef FEATURE_SATORI_GC
++        s_forcedGCInProgress &&
++#endif // FEATURE_SATORI_GC
++        RUNTIME_PROVIDER_CATEGORY_ENABLED(
+             TRACE_LEVEL_INFORMATION,
+             CLR_GCHEAPDUMP_KEYWORD);
+ }
+@@ -460,6 +473,9 @@ HRESULT ETW::GCLog::ForceGCForDiagnostics()
+     pThread->SetDeferredTransitionFrameForNativeHelperThread();
+     pThread->DisablePreemptiveMode();
+ 
++#ifdef FEATURE_SATORI_GC
++    ForcedGCHolder forcedGCHolder;
++#endif // FEATURE_SATORI_GC
+     hr = GCHeapUtilities::GetGCHeap()->GarbageCollect(
+         -1,     // all generations should be collected
+         FALSE,  // low_memory_p
+diff --git a/src/coreclr/nativeaot/Runtime/gcenv.ee.cpp b/src/coreclr/nativeaot/Runtime/gcenv.ee.cpp
+index 7c6975b2dfd..e74f2b92824 100644
+--- a/src/coreclr/nativeaot/Runtime/gcenv.ee.cpp
++++ b/src/coreclr/nativeaot/Runtime/gcenv.ee.cpp
+@@ -71,8 +71,6 @@ void GCToEEInterface::RestartEE(bool /* bUnused */)
+     GetThreadStore()->ResumeAllThreads(true);
+     GCHeapUtilities::GetGCHeap()->SetGCInProgress(FALSE);
+     GetThreadStore()->UnlockThreadStore();
+-
+-    FireEtwGCRestartEEEnd_V1(GetClrInstanceId());
+ }
+ 
+ void GCToEEInterface::GcStartWork(int condemned, int /*max_gen*/)
+@@ -91,6 +89,47 @@ void GCToEEInterface::BeforeGcScanRoots(int condemned, bool is_bgc, bool is_conc
+ #endif
+ }
+ 
++/*
++ * Scan current stack
++ */
++
++void GCToEEInterface::GcScanCurrentStackRoots(ScanFunc* fn, ScanContext* sc)
++{
++    Thread* pThread = ThreadStore::GetCurrentThread();
++    if (pThread->IsGCSpecial())
++        return;
++
++    InlinedThreadStaticRoot* pRoot = pThread->GetInlinedThreadStaticList();
++    while (pRoot != NULL)
++    {
++        STRESS_LOG2(LF_GC | LF_GCROOTS, LL_INFO100, "{ Scanning Thread's %p inline thread statics root %p. \n", pThread, pRoot);
++        EnumGcRef(&pRoot->m_threadStaticsBase, GCRK_Object, fn, sc);
++        pRoot = pRoot->m_next;
++    }
++
++    STRESS_LOG1(LF_GC | LF_GCROOTS, LL_INFO100, "{ Scanning Thread's %p thread statics root. \n", pThread);
++    EnumGcRef(pThread->GetThreadStaticStorage(), GCRK_Object, fn, sc);
++
++    STRESS_LOG1(LF_GC | LF_GCROOTS, LL_INFO100, "{ Starting scan of Thread %p\n", pThread);
++    sc->thread_under_crawl = pThread;
++#if defined(FEATURE_EVENT_TRACE) && !defined(DACCESS_COMPILE)
++    sc->dwEtwRootKind = kEtwGCRootKindStack;
++#endif
++
++    pThread->GcScanRoots(fn, sc);
++
++#if defined(FEATURE_EVENT_TRACE) && !defined(DACCESS_COMPILE)
++    sc->dwEtwRootKind = kEtwGCRootKindOther;
++#endif
++    STRESS_LOG1(LF_GC | LF_GCROOTS, LL_INFO100, "Ending scan of Thread %p }\n", pThread);
++
++    sc->thread_under_crawl = NULL;
++}
++
++/*
++ * Scan all stack roots
++ */
++
+ void GCToEEInterface::GcScanRoots(ScanFunc* fn, int condemned, int max_gen, ScanContext* sc)
+ {
+     // STRESS_LOG1(LF_GCROOTS, LL_INFO10, "GCScan: Phase = %s\n", sc->promotion ? "promote" : "relocate");
+@@ -164,6 +203,20 @@ void GCToEEInterface::AfterGcScanRoots(int condemned, int /*max_gen*/, ScanConte
+ #endif
+ }
+ 
++void GCToEEInterface::GcPoll()
++{
++    if (ThreadStore::IsTrapThreadsRequested())
++    {
++        Thread* pThread = ThreadStore::GetCurrentThread();
++        assert(!pThread->IsGCSpecial());
++        assert(pThread->IsCurrentThreadInCooperativeMode());
++        assert(pThread != ThreadStore::GetSuspendingThread());
++
++        pThread->EnablePreemptiveMode();
++        pThread->DisablePreemptiveMode();
++    }
++}
++
+ void GCToEEInterface::GcDone(int condemned)
+ {
+     // Invoke any registered callouts for the end of the collection.
+@@ -475,6 +528,26 @@ void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
+         assert(!"should never be called without FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP");
+ #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
+         return;
++
++#if FEATURE_SATORI_GC
++    case WriteBarrierOp::StartConcurrentMarkingSatori:
++        g_write_watch_table = args->write_watch_table;
++        g_sw_ww_enabled_for_gc_heap = true;
++        if (!is_runtime_suspended)
++        {
++            // If runtime is not suspended, force all threads to see the changed state before observing future allocations.
++            minipal_memory_barrier_process_wide();
++        }
++
++        return;
++
++    case WriteBarrierOp::StopConcurrentMarkingSatori:
++        assert(args->is_runtime_suspended && "the runtime must be suspended here!");
++        g_write_watch_table = args->write_watch_table;
++        g_sw_ww_enabled_for_gc_heap = false;
++        return;
++#endif
++
+     default:
+         assert(!"Unknokwn WriteBarrierOp enum");
+         return;
+@@ -509,7 +582,9 @@ bool GCToEEInterface::EagerFinalized(Object* obj)
+     // Eager finalization happens while scanning for unmarked finalizable objects
+     // after marking strongly reachable and prior to marking dependent and long weak handles.
+     // Managed code should not be running.
+-    ASSERT(GCHeapUtilities::GetGCHeap()->IsGCInProgressHelper());
++
++    // threadlocal GC is also ok
++    // ASSERT(GCHeapUtilities::GetGCHeap()->IsGCInProgressHelper());
+ 
+     // the lowermost 2 bits are reserved for storing additional info about the handle
+     // we can use these bits because handle is at least 4 byte aligned
+diff --git a/src/coreclr/nativeaot/Runtime/gcheaputilities.h b/src/coreclr/nativeaot/Runtime/gcheaputilities.h
+index ef99c354163..e03567c69ee 100644
+--- a/src/coreclr/nativeaot/Runtime/gcheaputilities.h
++++ b/src/coreclr/nativeaot/Runtime/gcheaputilities.h
+@@ -82,7 +82,9 @@ public:
+ 
+ #ifdef FEATURE_SVR_GC
+         _ASSERTE(g_heap_type != GC_HEAP_INVALID);
+-        return (g_heap_type == GC_HEAP_SVR);
++
++        // TODO: Satori is closer to SVR than WKS, since there is threading. Need a better API though.
++        return g_heap_type > GC_HEAP_WKS;
+ #else
+         return false;
+ #endif // FEATURE_SVR_GC
+diff --git a/src/coreclr/nativeaot/Runtime/gctoclreventsink.cpp b/src/coreclr/nativeaot/Runtime/gctoclreventsink.cpp
+index 3709a414fdf..962e3deb68f 100644
+--- a/src/coreclr/nativeaot/Runtime/gctoclreventsink.cpp
++++ b/src/coreclr/nativeaot/Runtime/gctoclreventsink.cpp
+@@ -223,6 +223,16 @@ void GCToCLREventSink::FireGCFitBucketInfo(uint16_t bucketKind, size_t size, uin
+     FireEtwGCFitBucketInfo(GetClrInstanceId(), bucketKind, size, count, valuesLen, values);
+ }
+ 
++void GCToCLREventSink::FireGCThreadLocalCollection(uint32_t count, uint32_t outcome, uint32_t trigger, uint32_t retry,
++    bool trackingProductive, uint64_t regionId, uint64_t requestedBytes, uint64_t allocationProgress,
++    uint64_t usableBefore, uint64_t usableAfter, uint64_t occupancyBefore, uint64_t occupancyAfter,
++    uint64_t escapedBytesBefore, uint64_t escapedBytesAfter, double durationNs)
++{
++    FireEtwGCThreadLocalCollection(GetClrInstanceId(), count, outcome, trigger, retry, trackingProductive,
++        regionId, requestedBytes, allocationProgress, usableBefore, usableAfter,
++        occupancyBefore, occupancyAfter, escapedBytesBefore, escapedBytesAfter, durationNs);
++}
++
+ void GCToCLREventSink::FirePinPlugAtGCTime(uint8_t* plugStart, uint8_t* plugEnd, uint8_t* gapBeforeSize)
+ {
+     FireEtwPinPlugAtGCTime(plugStart, plugEnd, gapBeforeSize, GetClrInstanceId());
+diff --git a/src/coreclr/nativeaot/Runtime/gctoclreventsink.h b/src/coreclr/nativeaot/Runtime/gctoclreventsink.h
+index a6ffed6f2ce..9a2dab2f7f7 100644
+--- a/src/coreclr/nativeaot/Runtime/gctoclreventsink.h
++++ b/src/coreclr/nativeaot/Runtime/gctoclreventsink.h
+@@ -93,9 +93,12 @@ public:
+     void FirePrvSetGCHandle(void *handleID, void *objectID, uint32_t kind, uint32_t generation);
+     void FireDestroyGCHandle(void *handleID);
+     void FirePrvDestroyGCHandle(void *handleID);
++    void FireGCThreadLocalCollection(uint32_t count, uint32_t outcome, uint32_t trigger, uint32_t retry,
++        bool trackingProductive, uint64_t regionId, uint64_t requestedBytes, uint64_t allocationProgress,
++        uint64_t usableBefore, uint64_t usableAfter, uint64_t occupancyBefore, uint64_t occupancyAfter,
++        uint64_t escapedBytesBefore, uint64_t escapedBytesAfter, double durationNs);
+ };
+ 
+ extern GCToCLREventSink g_gcToClrEventSink;
+ 
+ #endif // __GCTOCLREVENTSINK_H__
+-
+diff --git a/src/coreclr/nativeaot/Runtime/inc/MethodTable.h b/src/coreclr/nativeaot/Runtime/inc/MethodTable.h
+index 08f3072770b..7f3fe3f574e 100644
+--- a/src/coreclr/nativeaot/Runtime/inc/MethodTable.h
++++ b/src/coreclr/nativeaot/Runtime/inc/MethodTable.h
+@@ -343,6 +343,7 @@ public:
+     // Methods expected by the GC
+     uint32_t ContainsGCPointers() { return HasReferenceFields(); }
+     uint32_t ContainsGCPointersOrCollectible() { return HasReferenceFields(); }
++    bool Collectible() { return false; }
+     UInt32_BOOL SanityCheck() { return Validate(); }
+ };
+ 
+diff --git a/src/coreclr/nativeaot/Runtime/thread.cpp b/src/coreclr/nativeaot/Runtime/thread.cpp
+index 158c2698eb1..7a31a50cec2 100644
+--- a/src/coreclr/nativeaot/Runtime/thread.cpp
++++ b/src/coreclr/nativeaot/Runtime/thread.cpp
+@@ -51,7 +51,8 @@ thread_local ee_alloc_context::PerThreadRandom ee_alloc_context::t_random = PerT
+ 
+ PInvokeTransitionFrame* Thread::GetTransitionFrame()
+ {
+-    if (ThreadStore::GetSuspendingThread() == this)
++    if (ThreadStore::GetSuspendingThread() == this ||
++        ThreadStore::GetCurrentThread() == this)
+     {
+         // This thread is in cooperative mode, so we grab the deferred frame
+         // which is the frame from the most
+diff --git a/src/coreclr/nativeaot/Runtime/threadstore.cpp b/src/coreclr/nativeaot/Runtime/threadstore.cpp
+index 56828b71418..f6a5b977456 100644
+--- a/src/coreclr/nativeaot/Runtime/threadstore.cpp
++++ b/src/coreclr/nativeaot/Runtime/threadstore.cpp
+@@ -346,6 +346,14 @@ void ThreadStore::ResumeAllThreads(bool waitForGCEvent)
+         minipal_memory_barrier_process_wide();
+ #endif //TARGET_ARM || TARGET_ARM64 || TARGET_LOONGARCH64
+ 
++    if (waitForGCEvent)
++    {
++        // Fire the "restart end" event right before the threads are released. Once they are released,
++        // this thread may be preempted for a long time under CPU load, which would be wrongly reported
++        // as a part of the EE suspension.
++        FireEtwGCRestartEEEnd_V1(GetClrInstanceId());
++    }
++
+     RhpTrapThreads &= ~(uint32_t)TrapThreadsFlags::TrapThreads;
+     GCHeapUtilities::GetGCHeap()->SetSuspensionPending(false);
+ 
+diff --git a/src/coreclr/nativeaot/System.Private.CoreLib/src/Internal/Runtime/FrozenObjectHeapManager.cs b/src/coreclr/nativeaot/System.Private.CoreLib/src/Internal/Runtime/FrozenObjectHeapManager.cs
+index e9b41c447b8..abe361cca8e 100644
+--- a/src/coreclr/nativeaot/System.Private.CoreLib/src/Internal/Runtime/FrozenObjectHeapManager.cs
++++ b/src/coreclr/nativeaot/System.Private.CoreLib/src/Internal/Runtime/FrozenObjectHeapManager.cs
+@@ -32,6 +32,8 @@ internal unsafe partial class FrozenObjectHeapManager
+ 
+         private object? TryAllocateObject(MethodTable* type, nuint objectSize)
+         {
++            // TODO: Satori can allocate immortal objects naturally. Use that instead. (see: AllocateImmortalObject)
++
+             HalfBakedObject* obj = null;
+ 
+             using (m_Crst.EnterScope())
+diff --git a/src/coreclr/nativeaot/System.Private.CoreLib/src/System/Runtime/RuntimeImports.cs b/src/coreclr/nativeaot/System.Private.CoreLib/src/System/Runtime/RuntimeImports.cs
+index b174ba8e688..bc887938e1a 100644
+--- a/src/coreclr/nativeaot/System.Private.CoreLib/src/System/Runtime/RuntimeImports.cs
++++ b/src/coreclr/nativeaot/System.Private.CoreLib/src/System/Runtime/RuntimeImports.cs
+@@ -154,13 +154,11 @@ internal static void RhReRegisterForFinalize(object obj)
+         [RuntimeImport(RuntimeLibrary, "RhRegisterForFullGCNotification")]
+         internal static extern bool RhRegisterForFullGCNotification(int maxGenerationThreshold, int largeObjectHeapThreshold);
+ 
+-        [MethodImpl(MethodImplOptions.InternalCall)]
+-        [RuntimeImport(RuntimeLibrary, "RhWaitForFullGCApproach")]
+-        internal static extern int RhWaitForFullGCApproach(int millisecondsTimeout);
++        [LibraryImport(RuntimeLibrary)]
++        internal static partial int RhWaitForFullGCApproach(int millisecondsTimeout);
+ 
+-        [MethodImpl(MethodImplOptions.InternalCall)]
+-        [RuntimeImport(RuntimeLibrary, "RhWaitForFullGCComplete")]
+-        internal static extern int RhWaitForFullGCComplete(int millisecondsTimeout);
++        [LibraryImport(RuntimeLibrary)]
++        internal static partial int RhWaitForFullGCComplete(int millisecondsTimeout);
+ 
+         [MethodImpl(MethodImplOptions.InternalCall)]
+         [RuntimeImport(RuntimeLibrary, "RhCancelFullGCNotification")]

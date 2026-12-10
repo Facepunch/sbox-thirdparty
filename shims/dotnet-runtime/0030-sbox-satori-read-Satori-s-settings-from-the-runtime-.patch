@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 15:23:49 +0000
+Subject: sbox-satori: read Satori's settings from the runtime config too
+
+Satori's knobs had no public config name, so only DOTNET_gc* environment
+variables (hex) could set them. Each now also has one,
+System.GC.Satori.<Name>, which GCToEEInterface reads from the runtime
+properties (runtimeconfig.json, or MSBuild's
+RuntimeHostConfigurationOption) the way the stock collector reads its
+System.GC.* names: decimal, or hex with 0x, and the environment variable
+wins when both are set. A host can then configure Satori from the same
+place it configures the stock collector, and the stock collector ignores
+the names. Having a public name also lists each knob in
+GC.GetConfigurationVariables(), so a process can read back what the
+collector got.
+---
+ src/coreclr/gc/gcconfig.h | 45 ++++++++++++++++++++-------------------
+ 1 file changed, 23 insertions(+), 22 deletions(-)
+
+diff --git a/src/coreclr/gc/gcconfig.h b/src/coreclr/gc/gcconfig.h
+index 330752bdbfb..daba85a6ef2 100644
+--- a/src/coreclr/gc/gcconfig.h
++++ b/src/coreclr/gc/gcconfig.h
+@@ -149,28 +149,29 @@ public:
+     INT_CONFIG   (GCDGen0GrowthMinFactor,    "GCDGen0GrowthMinFactor",    "System.GC.DGen0GrowthMinFactor",    0,                  "Specifies the minimum growth factor in permil")                                          \
+     INT_CONFIG   (GCDGen0GrowthMaxFactor,    "GCDGen0GrowthMaxFactor",    "System.GC.DGen0GrowthMaxFactor",    0,                  "Specifies the maximum growth factor in permil")                                          \
+     BOOL_CONFIG  (GCCacheSizeFromSysConf,    "GCCacheSizeFromSysConf",    NULL,                                false,              "Specifies using sysconf to retrieve the last level cache size for Unix.")                \
+-/* FEATURE_SATORI_GC */                                                                                                                                                                                                      \
+-    BOOL_CONFIG  (RelocatingInGen1,          "gcRelocatingGen1",          NULL,                                true,               "Specifies whether GC can relocate objects in Gen1 GC")                                   \
+-    BOOL_CONFIG  (RelocatingInGen2,          "gcRelocatingGen2",          NULL,                                true,               "Specifies whether GC can relocate objects in Gen2 GC")                                   \
+-    INT_CONFIG   (ParallelGC,                "gcParallel",                NULL,                                -1,                 "Specifies max number of addtional GC threads. 0 - no helpers, -1 - default")             \
+-    BOOL_CONFIG  (Gen0GC,                    "gcGen0",                    NULL,                                true,               "Specifies whether Gen0 GC can be performed")                                             \
+-    BOOL_CONFIG  (Gen1GC,                    "gcGen1",                    NULL,                                true,               "Specifies whether Gen1 GC can be performed")                                             \
+-    BOOL_CONFIG  (UseTHP,                    "gcTHP",                     NULL,                                true,               "Specifies whether Transparent Huge Pages can be used. (Linux only)")                     \
+-    INT_CONFIG   (DecommitCards,             "gcDecommitCards",           NULL,                                -1,                 "Specifies whether the cards of free memory are decommitted. 0 - the card table of a page is committed in full and stays committed, -1 - default (0 with THP, otherwise 1)") \
+-    BOOL_CONFIG  (TrimmigGC,                 "gcTrim",                    NULL,                                true,               "Specifies whether background trimming is enabled")                                       \
+-    INT_CONFIG   (TrimPeakHold,              "gcTrimPeakHold",            NULL,                                -1,                 "Specifies for how long (in seconds, hex: A is 10) background trimming keeps the memory that the heap had in use at its recent peaks. 0 - no hold, -1 - default (10)") \
+-    BOOL_CONFIG  (PacingGC,                  "gcPace",                    NULL,                                true,               "Specifies whether allocation pacing is enabled")                                         \
+-    INT_CONFIG   (GCRate,                    "gcRate",                    NULL,                                -1,                 "Specifies soft min limit for time between GCs in milliseconds. -1 - default")            \
+-    INT_CONFIG   (GCSpin,                    "gcSpin",                    NULL,                                -1,                 "Spin")                                                                                   \
+-    INT_CONFIG   (BlockingSpin,              "gcBlockingSpin",            NULL,                                1000,               "Specifies (hex, in microseconds) how long idle GC helpers spin before sleeping in the pause of a Gen2 GC that relocates incrementally (see gcIncrReloc). 0 - same as gcSpin. Default 3E8 (1 ms)") \
+-    INT_CONFIG   (Gen2Target,                "gcGen2Target",              NULL,                                -1,                 "Specifies target for Gen2 GC (in terms of % of the last known size)")                    \
+-    INT_CONFIG   (Gen1Target,                "gcGen1Target",              NULL,                                -1,                 "Specifies target for Gen1 GC (in terms of % of the last known size)")                    \
+-    INT_CONFIG   (ReusableTarget,            "gcReusableTarget",          NULL,                                -1,                 "Specifies how much free space may be held in reusable regions (in terms of % of expected gen1 allocation)") \
+-    INT_CONFIG   (TrackBackoff,              "gcTrackBackoff",            NULL,                                -1,                 "Specifies max number of regions a thread allocates untracked after unproductive escape tracking (hex). 0 - disabled, -1 - default") \
+-    BOOL_CONFIG  (IncrReloc,                 "gcIncrReloc",               NULL,                                true,               "Specifies whether a Gen2 GC in low latency mode, which does not relocate regularly, can relocate a small preselected set of regions. Other modes do not relocate incrementally. Off when gcRelocatingGen2 is off") \
+-    INT_CONFIG   (IncrRelocBudget,           "gcIncrRelocBudget",         NULL,                                -1,                 "Specifies the pause (hex, in microseconds) that incremental relocation may add to a Gen2 GC. It is only a limit, see gcIncrRelocBacklog. The cost model is calibrated at run time. 0 - no incremental relocation. -1 - default (4 ms)") \
+-    INT_CONFIG   (IncrRelocRefs,             "gcIncrRelocRefs",           NULL,                                -1,                 "Specifies max number of recorded references (hex) after which incremental relocation is abandoned. -1 or 0 - derived from the budget") \
+-    INT_CONFIG   (IncrRelocBacklog,          "gcIncrRelocBacklog",        NULL,                                -1,                 "Specifies (hex, in percent of Gen2 space) how much reclaimable space may remain in sparse regions. Incremental relocation relocates only as much as brings it down to this. -1 - default (25%)") \
++/* FEATURE_SATORI_GC. Each is read from DOTNET_<private name> (hex) or, when that is not set, from the runtime config */ \
++/* property System.GC.Satori.<Name> (decimal, or hex with 0x), as runtimeconfig.json or RuntimeHostConfigurationOption set it */ \
++    BOOL_CONFIG  (RelocatingInGen1,          "gcRelocatingGen1",          "System.GC.Satori.RelocatingGen1",   true,               "Specifies whether GC can relocate objects in Gen1 GC")                                   \
++    BOOL_CONFIG  (RelocatingInGen2,          "gcRelocatingGen2",          "System.GC.Satori.RelocatingGen2",   true,               "Specifies whether GC can relocate objects in Gen2 GC")                                   \
++    INT_CONFIG   (ParallelGC,                "gcParallel",                "System.GC.Satori.Parallel",         -1,                 "Specifies max number of addtional GC threads. 0 - no helpers, -1 - default")             \
++    BOOL_CONFIG  (Gen0GC,                    "gcGen0",                    "System.GC.Satori.Gen0",             true,               "Specifies whether Gen0 GC can be performed")                                             \
++    BOOL_CONFIG  (Gen1GC,                    "gcGen1",                    "System.GC.Satori.Gen1",             true,               "Specifies whether Gen1 GC can be performed")                                             \
++    BOOL_CONFIG  (UseTHP,                    "gcTHP",                     "System.GC.Satori.THP",              true,               "Specifies whether Transparent Huge Pages can be used. (Linux only)")                     \
++    INT_CONFIG   (DecommitCards,             "gcDecommitCards",           "System.GC.Satori.DecommitCards",    -1,                 "Specifies whether the cards of free memory are decommitted. 0 - the card table of a page is committed in full and stays committed, -1 - default (0 with THP, otherwise 1)") \
++    BOOL_CONFIG  (TrimmigGC,                 "gcTrim",                    "System.GC.Satori.Trim",             true,               "Specifies whether background trimming is enabled")                                       \
++    INT_CONFIG   (TrimPeakHold,              "gcTrimPeakHold",            "System.GC.Satori.TrimPeakHold",     -1,                 "Specifies for how long (in seconds, hex: A is 10) background trimming keeps the memory that the heap had in use at its recent peaks. 0 - no hold, -1 - default (10)") \
++    BOOL_CONFIG  (PacingGC,                  "gcPace",                    "System.GC.Satori.Pace",             true,               "Specifies whether allocation pacing is enabled")                                         \
++    INT_CONFIG   (GCRate,                    "gcRate",                    "System.GC.Satori.Rate",             -1,                 "Specifies soft min limit for time between GCs in milliseconds. -1 - default")            \
++    INT_CONFIG   (GCSpin,                    "gcSpin",                    "System.GC.Satori.Spin",             -1,                 "Spin")                                                                                   \
++    INT_CONFIG   (BlockingSpin,              "gcBlockingSpin",            "System.GC.Satori.BlockingSpin",     1000,               "Specifies (hex, in microseconds) how long idle GC helpers spin before sleeping in the pause of a Gen2 GC that relocates incrementally (see gcIncrReloc). 0 - same as gcSpin. Default 3E8 (1 ms)") \
++    INT_CONFIG   (Gen2Target,                "gcGen2Target",              "System.GC.Satori.Gen2Target",       -1,                 "Specifies target for Gen2 GC (in terms of % of the last known size)")                    \
++    INT_CONFIG   (Gen1Target,                "gcGen1Target",              "System.GC.Satori.Gen1Target",       -1,                 "Specifies target for Gen1 GC (in terms of % of the last known size)")                    \
++    INT_CONFIG   (ReusableTarget,            "gcReusableTarget",          "System.GC.Satori.ReusableTarget",   -1,                 "Specifies how much free space may be held in reusable regions (in terms of % of expected gen1 allocation)") \
++    INT_CONFIG   (TrackBackoff,              "gcTrackBackoff",            "System.GC.Satori.TrackBackoff",     -1,                 "Specifies max number of regions a thread allocates untracked after unproductive escape tracking (hex). 0 - disabled, -1 - default") \
++    BOOL_CONFIG  (IncrReloc,                 "gcIncrReloc",               "System.GC.Satori.IncrReloc",        true,               "Specifies whether a Gen2 GC in low latency mode, which does not relocate regularly, can relocate a small preselected set of regions. Other modes do not relocate incrementally. Off when gcRelocatingGen2 is off") \
++    INT_CONFIG   (IncrRelocBudget,           "gcIncrRelocBudget",         "System.GC.Satori.IncrRelocBudget",  -1,                 "Specifies the pause (hex, in microseconds) that incremental relocation may add to a Gen2 GC. It is only a limit, see gcIncrRelocBacklog. The cost model is calibrated at run time. 0 - no incremental relocation. -1 - default (4 ms)") \
++    INT_CONFIG   (IncrRelocRefs,             "gcIncrRelocRefs",           "System.GC.Satori.IncrRelocRefs",    -1,                 "Specifies max number of recorded references (hex) after which incremental relocation is abandoned. -1 or 0 - derived from the budget") \
++    INT_CONFIG   (IncrRelocBacklog,          "gcIncrRelocBacklog",        "System.GC.Satori.IncrRelocBacklog", -1,                 "Specifies (hex, in percent of Gen2 space) how much reclaimable space may remain in sparse regions. Incremental relocation relocates only as much as brings it down to this. -1 - default (25%)") \
+ 
+ // This class is responsible for retreiving configuration information
+ // for how the GC should operate.
