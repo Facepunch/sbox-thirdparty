@@ -348,10 +348,28 @@ jobs:
         shell: bash
         run: |
           exe=; [ "$RUNNER_OS" = Windows ] && exe=.exe
-          # Arcade uses a machine-wide SDK when it has the exact version global.json asks for
-          sdk_root="$RT_ROOT/runtime/.dotnet"
-          if ! ls -d "$sdk_root"/sdk/11.* > /dev/null 2>&1; then sdk_root=$(dirname "$(command -v dotnet || echo .)"); fi
-          ls -d "$sdk_root"/sdk/11.* > /dev/null 2>&1 || { echo "::error::No .NET 11 SDK to build the smoke test with"; exit 1; }
+
+          # The SDK to build it with: the one the runtime build used. Arcade installs it into the tree's
+          # .dotnet unless a dotnet it finds already has the version global.json asks for, as the Windows
+          # and macOS images' do. The first root with an sdk/11.* folder wins.
+          posix() { if command -v cygpath > /dev/null; then cygpath -u "$1"; else printf '%s\n' "$1"; fi; }
+          roots=("$RT_ROOT/runtime/.dotnet")
+          if [ -n "${DOTNET_ROOT:-}" ]; then roots+=("$(posix "$DOTNET_ROOT")"); fi
+          roots+=("$HOME/.dotnet")
+          if dotnet_on_path=$(command -v dotnet); then
+            # Often a link in a bin folder; the root is where it points
+            roots+=("$(dirname "$(readlink -f "$dotnet_on_path" 2> /dev/null || printf '%s\n' "$dotnet_on_path")")")
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then roots+=("$(posix "${ProgramFiles:-C:\\Program Files}")/dotnet"); fi
+          sdk_root=
+          for root in "${roots[@]}"; do
+            if ls -d "$root"/sdk/11.* > /dev/null 2>&1; then sdk_root=$root; break; fi
+          done
+          if [ -z "$sdk_root" ]; then
+            echo "::error::No .NET 11 SDK to build the smoke test with. Looked for sdk/11.* in: $(printf '%s; ' "${roots[@]}")"
+            exit 1
+          fi
+          echo "Building the smoke test with the SDK in $sdk_root ($(ls -d "$sdk_root"/sdk/11.* | tr '\n' ' '))"
 
           work="$RT_ROOT/smoke"
           rm -rf "$work"
