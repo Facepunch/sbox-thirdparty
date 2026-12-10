@@ -1,0 +1,404 @@
+name: Build dotnet-runtime
+
+# dotnet/runtime at a release tag with shims/dotnet-runtime's patch series applied: the .NET root sbox
+# ships in game/bin/dotnet. Windows builds with Build-Runtime.ps1, Linux and macOS with
+# build-runtime.sh: the same subset (clr+libs+packs+host, Release) and versioning properties. Each
+# archive holds one directory, dotnet/ (host/, shared/Microsoft.NETCore.App/<version>/, dotnet[.exe],
+# the licenses and sbox-runtime.txt), which sbox installs as game/bin/dotnet.
+#
+# The version is the runtime tag plus the series: <tag>-p<patch count>-<hash>, the hash being the first
+# 8 hex digits of the SHA-256 of `git ls-files -s -- 'shims/dotnet-runtime/*.patch'` (every patch's
+# name and content). A changed series is a new release. Re-running the same series replaces the assets
+# in place, which sbox picks up when RemoteDeps' Rebuild is bumped. A pushed tag must name the series of
+# the commit it's on.
+#
+# Linux builds the way official .NET does: in Microsoft's cross-build image, against its Ubuntu 18.04
+# rootfs, so the runtime needs glibc 2.27 and nothing newer. macOS builds on the image dotnet/runtime's
+# own CI uses. Every layout is checked and run (dotnet --info with an SDK on it) before it can be
+# published; Linux's also in the Steam Runtime 4 SDK sbox builds in and on Ubuntu 20.04.
+#
+# Expect 2-4 hours per platform. `platform` builds one platform, and `publish` off builds without
+# releasing. A failed build uploads its logs (binlog, CMake configure logs) as <platform>-logs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      lib_version:
+        description: 'dotnet/runtime tag (e.g. v11.0.1); the patch series is appended'
+        required: true
+        default: 'v11.0.1'
+      platform:
+        description: 'Platform to build, e.g. to re-run one that failed'
+        type: choice
+        default: all
+        options: [all, win64, linuxsteamrt64, osxarm64]
+      publish:
+        description: 'Publish what built as a release (adds to an existing one)'
+        type: boolean
+        default: true
+  push:
+    tags: ['dotnet-runtime-*']
+
+env:
+  # What dotnet/runtime's own pipeline builds linux-x64 in at v11.0.1
+  # (eng/pipelines/common/templates/pipeline-with-resources.yml); its rootfs is at /crossrootfs/x64.
+  LINUX_BUILD_IMAGE: mcr.microsoft.com/dotnet-buildtools/prereqs:azurelinux-3.0-net11.0-cross-amd64@sha256:2c0ee3ba3023323cdeb5c8f6dc18de70dda1c34e1a36b212e931eee572bf49f4
+  # The image sbox's Linux build runs in, and the other libraries here build in
+  STEAMRT_IMAGE: registry.gitlab.steamos.cloud/steamrt/steamrt4/sdk:4.0.20260805.254769
+  # The newest glibc symbol version the Linux runtime may need: the cross-build rootfs's
+  GLIBC_FLOOR: '2.27'
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      runtime_tag: ${{ steps.ver.outputs.runtime_tag }}
+      lib_version: ${{ steps.ver.outputs.lib_version }}
+      release_tag: ${{ steps.ver.outputs.release_tag }}
+      matrix: ${{ steps.ver.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: ver
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.lib_version }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+        run: |
+          count=$(git ls-files -- 'shims/dotnet-runtime/*.patch' | wc -l | tr -d ' ')
+          hash=$(git ls-files -s -- 'shims/dotnet-runtime/*.patch' | sha256sum | cut -c1-8)
+          if [ "$EVENT" = "push" ]; then
+            V="${REF_NAME#dotnet-runtime-}"
+            T="${V%-p*-*}"
+          else
+            T="$INPUT_VERSION"
+          fi
+          V_SERIES="$T-p$count-$hash"
+          if [ "$EVENT" = "push" ] && [ "$V" != "$V_SERIES" ]; then
+            echo "::error::Tag $REF_NAME names a different patch series than this commit has: its version is $V_SERIES"
+            exit 1
+          fi
+          echo "dotnet/runtime $T with $count patches: dotnet-runtime-$V_SERIES"
+
+          all='[{"os":"windows-latest","platform":"win64"},{"os":"ubuntu-24.04","platform":"linuxsteamrt64"},{"os":"macos-15","platform":"osxarm64"}]'
+          matrix=$(jq -c --arg p "${INPUT_PLATFORM:-all}" '{include: [.[] | select($p == "all" or .platform == $p)]}' <<<"$all")
+
+          {
+            echo "runtime_tag=$T"
+            echo "lib_version=$V_SERIES"
+            echo "release_tag=dotnet-runtime-$V_SERIES"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: setup
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.platform }}
+    # The hosted runner limit is 6 hours. The build step stops sooner, so a slow build still uploads its logs.
+    timeout-minutes: 355
+    env:
+      RUNTIME_TAG: ${{ needs.setup.outputs.runtime_tag }}
+      ARCHIVE: dotnet-runtime-${{ needs.setup.outputs.lib_version }}-${{ matrix.platform }}
+
+    steps:
+      # The build needs 20-25 GB: the tree, its artifacts and the NuGet packages. Build on whichever
+      # volume has the most room, at a short path: Windows builds have paths close to 260 characters.
+      - name: Choose the build volume (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name.Length -eq 1 -and $_.Free -gt 0 }
+          $drives | Format-Table Name, Root, @{ n = 'Free GB'; e = { [math]::Round( $_.Free / 1GB ) } }, @{ n = 'Used GB'; e = { [math]::Round( $_.Used / 1GB ) } }
+          $best = $drives | Sort-Object Free -Descending | Select-Object -First 1
+          # Forward slashes, so the same value works in bash, PowerShell and upload-artifact
+          "RT_ROOT=$($best.Name):/rt" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      # ubuntu-24.04 starts with about 20 GB free on /; the toolchains this job doesn't use free about 30 more.
+      - name: Choose the build volume (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
+          sudo docker image prune --all --force > /dev/null
+          df -h / /mnt || true
+          root_free=$(df --output=avail -B1 / | tail -n 1)
+          mnt_free=$(df --output=avail -B1 /mnt 2>/dev/null | tail -n 1 || echo 0)
+          dir=/rt
+          if [ "${mnt_free:-0}" -gt "$root_free" ]; then dir=/mnt/rt; fi
+          sudo mkdir -p "$dir"
+          sudo chown "$(id -u):$(id -g)" "$dir"
+          echo "Building in $dir"
+          echo "RT_ROOT=$dir" >> "$GITHUB_ENV"
+
+      - name: Choose the build volume (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          df -h /
+          # Should the image ever come with less room, other Xcode versions are the bulk of it
+          if [ "$(df -k / | awk 'NR == 2 { print $4 }')" -lt $(( 50 * 1024 * 1024 )) ]; then
+            current=$(cd "$(xcode-select -p)/../.." && pwd -P)
+            for xcode in /Applications/Xcode*.app; do
+              [ -L "$xcode" ] && continue
+              [ "$(cd "$xcode" && pwd -P)" = "$current" ] || sudo rm -rf "$xcode"
+            done
+            df -h /
+          fi
+          mkdir -p "$HOME/rt"
+          echo "RT_ROOT=$HOME/rt" >> "$GITHUB_ENV"
+
+      # .gitattributes keeps the patches byte-exact (-text), which git am needs
+      - uses: actions/checkout@v4
+
+      # Just the tag, which is all git am --3way needs: every patch applies to it or to the one before.
+      - name: Fetch dotnet/runtime ${{ needs.setup.outputs.runtime_tag }}
+        shell: bash
+        run: |
+          git init -q "$RT_ROOT/runtime"
+          git -C "$RT_ROOT/runtime" remote add origin https://github.com/dotnet/runtime
+          git -C "$RT_ROOT/runtime" fetch --quiet --depth 1 --no-tags origin "+refs/tags/$RUNTIME_TAG:refs/tags/$RUNTIME_TAG"
+          git -C "$RT_ROOT/runtime" log -1 --format='%H %cd' "refs/tags/$RUNTIME_TAG^{commit}"
+
+      #
+      # Windows: Build-Runtime.ps1, as a local build runs it
+      #
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+
+      # CMake and Ninja from Visual Studio, as Build-Runtime.ps1 takes them when nothing else has them;
+      # the runner's own CMake would otherwise stop it looking there, and the image needn't have Ninja.
+      - name: Toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $cmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake'
+          if ( -not $vs -or -not (Test-Path "$cmake\CMake\bin\cmake.exe") -or -not (Test-Path "$cmake\Ninja\ninja.exe") ) { throw "No CMake and Ninja in Visual Studio ($vs)" }
+          "$cmake\Ninja", "$cmake\CMake\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          Write-Host "Visual Studio $(& $vswhere -latest -prerelease -products * -property catalog_productDisplayVersion) at $vs"
+          & "$cmake\CMake\bin\cmake.exe" --version
+          & "$cmake\Ninja\ninja.exe" --version
+
+      # -bl reaches MSBuild either way: as Arcade's switch or among the properties
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 310
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\shims\dotnet-runtime\Build-Runtime.ps1" `
+            -RuntimeRepo "$env:RT_ROOT/runtime" `
+            -OutputDir "$env:GITHUB_WORKSPACE\out\dotnet" `
+            -Tag $env:RUNTIME_TAG `
+            -ExtraBuildArgs '-bl'
+
+      #
+      # Linux: build-runtime.sh in Microsoft's cross-build image. The tree and the NuGet packages are
+      # on the build volume, mounted at the same path, so logs and the stamp name real paths.
+      #
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 310
+        run: |
+          docker pull --quiet "$LINUX_BUILD_IMAGE"
+          docker run --rm \
+            -v "$RT_ROOT:$RT_ROOT" -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$RT_ROOT" \
+            -e ROOTFS_DIR=/crossrootfs/x64 \
+            -e NUGET_PACKAGES="$RT_ROOT/nuget" \
+            -e DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+            "$LINUX_BUILD_IMAGE" \
+            bash -c 'command -v git > /dev/null || tdnf install -y git; exec bash "$@"' bash \
+              "$GITHUB_WORKSPACE/shims/dotnet-runtime/build-runtime.sh" \
+              --runtime-repo "$RT_ROOT/runtime" \
+              --output-dir "$GITHUB_WORKSPACE/out/dotnet" \
+              --tag "$RUNTIME_TAG" \
+              -- -bl
+          # The container ran as root
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE/out"
+
+      #
+      # macOS: build-runtime.sh on the runner, with the dependencies dotnet/runtime's CI installs
+      #
+      - name: Toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          xcodebuild -version
+          xcrun --show-sdk-path
+          git -C "$RT_ROOT/runtime" show "refs/tags/$RUNTIME_TAG:eng/common/native/install-dependencies.sh" > "$RUNNER_TEMP/install-dependencies.sh"
+          sh "$RUNNER_TEMP/install-dependencies.sh" osx
+          cmake --version
+          ninja --version
+          python3 --version
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 310
+        run: |
+          bash shims/dotnet-runtime/build-runtime.sh \
+            --runtime-repo "$RT_ROOT/runtime" \
+            --output-dir "$GITHUB_WORKSPACE/out/dotnet" \
+            --tag "$RUNTIME_TAG" \
+            -- -bl
+
+      #
+      # Package and upload, then check: a layout that fails a check is still there to look at, but
+      # the release job only runs when every check passed.
+      #
+      - name: Stamp the run
+        shell: pwsh
+        run: Add-Content -Path out/dotnet/sbox-runtime.txt -Value "sbox-thirdparty $env:GITHUB_SHA $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path out\dotnet -DestinationPath "$env:ARCHIVE.zip"
+
+      # COPYFILE_DISABLE keeps macOS's tar from adding ._ metadata files
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        run: COPYFILE_DISABLE=1 tar -czf "$ARCHIVE.tar.gz" -C out dotnet
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dotnet-runtime-${{ matrix.platform }}
+          path: ${{ env.ARCHIVE }}.*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Check the layout
+        shell: bash
+        run: |
+          cd out/dotnet
+          cat sbox-runtime.txt
+          exe=; [ "$RUNNER_OS" = Windows ] && exe=.exe
+          fail() { echo "::error::$*"; exit 1; }
+
+          for item in host shared "dotnet$exe" LICENSE.txt ThirdPartyNotices.txt sbox-runtime.txt; do
+            [ -e "$item" ] || fail "The layout has no $item"
+          done
+          for entry in * .[!.]*; do
+            [ -e "$entry" ] || continue
+            case "$entry" in host|shared|"dotnet$exe"|LICENSE.txt|ThirdPartyNotices.txt|sbox-runtime.txt) ;; *) fail "The layout has $entry, which isn't part of a .NET root" ;; esac
+          done
+
+          # A release version, so apps targeting 11.0.0 roll forward to it
+          frameworks=$(ls shared/Microsoft.NETCore.App)
+          [ "$frameworks" = "${RUNTIME_TAG#v}" ] || fail "shared/Microsoft.NETCore.App holds '$frameworks', not ${RUNTIME_TAG#v}"
+          for entry in shared/*; do
+            [ "$entry" = shared/Microsoft.NETCore.App ] || fail "shared/ holds $entry as well as Microsoft.NETCore.App"
+          done
+
+          links=$(find . -type l)
+          [ -z "$links" ] || fail "The layout has symlinks, which sbox's install copies as files: $links"
+
+          if [ "$RUNNER_OS" != Windows ]; then
+            for f in dotnet "shared/Microsoft.NETCore.App/$frameworks/createdump"; do
+              [ -x "$f" ] || fail "$f isn't executable"
+            done
+          fi
+          echo "$(find . -type f | wc -l | tr -d ' ') files, $(du -sh . | cut -f1)"
+
+      # Built against the rootfs, nothing may need a newer glibc than it has. Lists what each binary
+      # links against too, for the Steam Runtime question.
+      - name: Check glibc (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          report=$(mktemp)
+          while IFS= read -r -d '' f; do
+            glibc=$(objdump -T "$f" 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1 || true)
+            glibcxx=$(objdump -T "$f" 2>/dev/null | grep -o 'GLIBCXX_[0-9][0-9.]*' | sed 's/^GLIBCXX_//' | sort -uV | tail -n 1 || true)
+            needed=$(objdump -p "$f" | awk '/NEEDED/ { print $2 }' | tr '\n' ' ')
+            printf '%-6s %-8s %s [%s]\n' "${glibc:--}" "${glibcxx:--}" "${f#out/dotnet/}" "$needed" | tee -a "$report"
+          done < <(find out/dotnet -type f \( -name '*.so' -o -name dotnet -o -name createdump \) -print0 | sort -z)
+          worst=$(awk '$1 != "-" { print $1 }' "$report" | sort -V | tail -n 1)
+          echo "Newest glibc symbol version needed: $worst (allowed: $GLIBC_FLOOR)"
+          if [ "$(printf '%s\n' "$worst" "$GLIBC_FLOOR" | sort -V | tail -n 1)" != "$GLIBC_FLOOR" ]; then
+            echo "::error::The runtime needs glibc $worst, newer than $GLIBC_FLOOR: it wasn't built against the cross-build rootfs"
+            exit 1
+          fi
+
+      - name: Check the deployment target (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          for f in out/dotnet/dotnet out/dotnet/shared/Microsoft.NETCore.App/*/libcoreclr.dylib; do
+            echo "$f: $(otool -l "$f" | awk '/LC_BUILD_VERSION/ { found = 1 } found && /minos/ { print "macOS " $2; exit }')"
+          done
+
+      # Runs `dotnet --info` with an SDK on the built host and runtime, which loads CoreCLR, the JIT and
+      # Satori and runs the SDK's managed code. The SDK is the one the build used. Globalization is
+      # invariant: sbox brings its own ICU, and the containers have none.
+      - name: Run it
+        shell: bash
+        run: |
+          exe=; [ "$RUNNER_OS" = Windows ] && exe=.exe
+          framework=$(ls out/dotnet/shared/Microsoft.NETCore.App)
+          sdk=$(ls -d "$RT_ROOT"/runtime/.dotnet/sdk/11.* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$sdk" ]; then
+            # Arcade uses a machine-wide SDK when it has the exact version global.json asks for
+            global=$(dirname "$(command -v dotnet)")
+            sdk=$(ls -d "$global"/sdk/11.* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          [ -n "$sdk" ] || { echo "::error::No .NET 11 SDK to run the runtime with"; exit 1; }
+          echo "SDK: $sdk"
+
+          smoke="$RT_ROOT/smoke"
+          rm -rf "$smoke"
+          mkdir -p "$smoke/sdk"
+          cp -R out/dotnet/. "$smoke/"
+          cp -R "$sdk" "$smoke/sdk/"
+          if [ -d "$sdk/../../sdk-manifests" ]; then cp -R "$sdk/../../sdk-manifests" "$smoke/"; fi
+
+          check() {
+            tee "$RUNNER_TEMP/info.txt"
+            grep -q "Microsoft.NETCore.App $framework \[" "$RUNNER_TEMP/info.txt" || { echo "::error::$1: the host didn't find Microsoft.NETCore.App $framework"; return 1; }
+            grep -q "Base Path:" "$RUNNER_TEMP/info.txt" || { echo "::error::$1: the SDK's managed code didn't run"; return 1; }
+          }
+          vars=(DOTNET_MULTILEVEL_LOOKUP=0 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1)
+          docker_vars=()
+          for var in "${vars[@]}"; do docker_vars+=(-e "$var"); done
+
+          echo "::group::$RUNNER_OS runner"
+          (cd "$smoke" && env -u DOTNET_ROOT "${vars[@]}" HOME="$RUNNER_TEMP/home" "./dotnet$exe" --info) | check "$RUNNER_OS runner"
+          echo "::endgroup::"
+
+          if [ "$RUNNER_OS" = Linux ]; then
+            for image in "$STEAMRT_IMAGE" ubuntu:20.04; do
+              echo "::group::$image"
+              docker run --rm -v "$smoke:$smoke:ro" -w "$smoke" "${docker_vars[@]}" -e HOME=/tmp "$image" \
+                sh -c 'grep PRETTY_NAME /etc/os-release; ldd --version | head -n 1; exec ./dotnet --info' | check "$image"
+              echo "::endgroup::"
+            done
+          fi
+
+      - name: Upload the build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotnet-runtime-${{ matrix.platform }}-logs
+          path: |
+            ${{ env.RT_ROOT }}/runtime/artifacts/log/
+            ${{ env.RT_ROOT }}/runtime/msbuild.binlog
+            ${{ env.RT_ROOT }}/runtime/artifacts/obj/**/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ env.RT_ROOT }}/runtime/artifacts/obj/**/CMakeFiles/CMakeError.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Disk use
+        if: always()
+        shell: bash
+        run: df -h
+
+  release:
+    needs: [setup, build]
+    if: github.event_name == 'push' || inputs.publish
+    uses: ./.github/workflows/_release.yml
+    with:
+      release_tag: ${{ needs.setup.outputs.release_tag }}
+      display_name: "dotnet-runtime ${{ needs.setup.outputs.lib_version }}"

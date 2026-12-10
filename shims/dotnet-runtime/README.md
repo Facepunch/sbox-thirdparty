@@ -2,7 +2,8 @@
 
 A from-source build of [dotnet/runtime](https://github.com/dotnet/runtime) at tag `v11.0.1`,
 with the patch series in this folder applied, laid out as a .NET root for sbox's
-`game/bin/dotnet`. Local Windows builds only; nothing here is built by a workflow or shipped.
+`game/bin/dotnet`. The `dotnet-runtime` workflow builds it for win64, linuxsteamrt64 and osxarm64
+and publishes it as a release (see [Releases](#releases)); the scripts here build it locally.
 
 The patches are `*.patch` files from `git format-patch`, applied in file name order with
 `git am --3way`. Without them the build is stock 11.0.1.
@@ -42,8 +43,8 @@ characters and Windows long paths may be off. Its global.json SDK is fetched int
 ```
 
 This checks out the tag, applies the patches, builds `clr+libs+packs+host` in Release, and
-replaces each `-OutputDir` with `host\`, `shared\Microsoft.NETCore.App\11.0.1\` and `dotnet.exe`
-from the runtime archive the build makes. The clone must have no uncommitted changes.
+replaces each `-OutputDir` with `host\`, `shared\Microsoft.NETCore.App\11.0.1\`, `dotnet.exe` and
+the licenses from the runtime archive the build makes. The clone must have no uncommitted changes.
 `-SkipCheckout` rebuilds the tree as it is, `-SkipBuild` only lays out the last build.
 `sbox-runtime.txt` in the layout records the commit, the patches and the build arguments.
 
@@ -60,6 +61,33 @@ would, plus three versioning properties:
 
 It doesn't pass `OfficialBuildId`, which would also turn on steps meant for Microsoft's
 official builds.
+
+On Linux and macOS, `build-runtime.sh` does the same with `./build.sh`. With `ROOTFS_DIR` set,
+as Microsoft's cross-build images have it, it builds with `--cross` against that rootfs.
+
+```sh
+./build-runtime.sh --runtime-repo ~/rt/runtime --output-dir ~/sbox/game/bin/dotnet
+```
+
+## Releases
+
+`.github/workflows/dotnet-runtime.yml` builds each platform, checks the layout and runs it
+(`dotnet --info` with an SDK) before it publishes anything:
+
+```sh
+gh workflow run dotnet-runtime.yml -f lib_version=v11.0.1                    # all platforms
+gh workflow run dotnet-runtime.yml -f platform=linuxsteamrt64 -f publish=false
+```
+
+The version is the tag and the series, `v11.0.1-p<patches>-<hash>`. The hash is the first 8 hex
+digits of the SHA-256 of `git ls-files -s -- 'shims/dotnet-runtime/*.patch'`, run from the repo
+root. A changed series is a new release, `dotnet-runtime-<version>`. Re-running a series replaces
+that release's assets, so bump `Rebuild` in sbox's `RemoteDeps`. Each asset,
+`dotnet-runtime-<version>-<platform>.zip` (win64) or `.tar.gz`, holds the layout as `dotnet/`.
+
+Linux builds in Microsoft's cross-build image against its Ubuntu 18.04 rootfs, as official .NET
+does, so it needs glibc 2.27 or newer. The workflow checks that and also runs the layout in the
+Steam Runtime 4 SDK and on Ubuntu 20.04. macOS builds on `macos-15`, as dotnet/runtime's CI does.
 
 ## Using it
 
