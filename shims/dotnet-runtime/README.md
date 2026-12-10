@@ -19,7 +19,9 @@ The patches are `*.patch` files from `git format-patch`, applied in file name or
 | 0013–0015 | IL the VM generates as a sandboxed method's body counts as sandboxed. Sandboxed code can't use `UnsafeAccessor`, P/Invoke, unmanaged `calli` or COM |
 | 0016–0017, 0021 | A `JsonDocument` holds arrays the GC owns, and a JSON converter that can be sandboxed code never gets a pooled or cached writer |
 | 0018–0020 | `DeflateStream` keeps its buffer and zlib state until its last operation ends, and neither zlib nor the inflater keeps reading a caller's buffer after the call |
-| 0022–0024 | JIT: a bounds check, or a length used as one, is never taken from a different load of a field than the array being accessed |
+| 0022–0024 | JIT: CSE, redundant branch elimination and strength reduction never take a bounds check, or a length used as one, from a different load of a field than the array being accessed |
+| 0025 | The stream override refusal of 0009–0011 also covers a class that derives from a sandboxed class without being in a sandboxed module itself, which is what a script class is |
+| 0026 | JIT: a loop cloned for `a[i][j]` indexes the one load of `a[i]` whose length its conditions tested, and isn't cloned for that access when the loop could change `a[i]` |
 
 ## Building
 

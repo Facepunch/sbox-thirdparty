@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 22:11:02 +0000
+Subject: sbox: Refuse stream slot overrides in classes deriving from sandboxed
+ ones
+
+A context nobody marked sandboxed can hold untrusted code too, such as a
+script compiler's output, and its classes can derive from package classes.
+A class deriving from a package's MemoryStream subclass could put its own
+Read and Write in Stream's slots and get the arrays framework callers rent
+from the process-wide pool. The load-time check now treats code as
+sandboxed when its class is, or derives from, a class from a sandboxed
+module. A class deriving from a package class declared as deriving from
+Stream itself still overrides those members: they bind to SandboxedStream's
+slots, which the bridge feeds.
+---
+ src/coreclr/vm/class.cpp   | 25 +++++++++++++++++++++----
+ src/coreclr/vm/clsload.hpp |  3 ++-
+ 2 files changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/src/coreclr/vm/class.cpp b/src/coreclr/vm/class.cpp
+index 234f890dfad..8e69a3bf59e 100644
+--- a/src/coreclr/vm/class.cpp
++++ b/src/coreclr/vm/class.cpp
+@@ -1533,8 +1533,13 @@ void ClassLoader::ValidateMethodsWithCovariantReturnTypes(MethodTable* pMT)
+ // CoreLib). The code in those slots must never be sandboxed code. A sandboxed class declared as deriving from Stream
+ // gets SandboxedStream as its parent, whose sealed methods hold them (ClassLoader::GetSandboxedStreamParent); one
+ // deriving from another Stream class (MemoryStream, GZipStream, ...) gets that class's methods in them, unless it
+-// overrides them. This refuses a sandboxed class whose final vtable has sandboxed code in one of those slots, whichever
+-// way it got there: an override of a Stream subclass's member, or anything that gets past the parent swap.
++// overrides them. This refuses a class whose final vtable has sandboxed code in one of those slots, whichever way it got
++// there: an override of a Stream subclass's member, or anything that gets past the parent swap.
++//
++// Code is sandboxed here when its class is, or derives from, a class from a sandboxed module. A context nobody marked can
++// hold untrusted code too (a script compiler's output, say), and its classes can derive from sandboxed ones; trusted code
++// has no reason to put its own methods in these slots of a class built on sandboxed code, so it can't either. The parent
++// swap needs no such rule: a class declared as deriving from Stream itself has no ancestor that could be sandboxed.
+ //
+ // The slots are Stream's for the members named below, with their async variants; SandboxedStreamBridge's own, which
+ // only pass memory of its own; and MemoryStream.WriteTo(Stream). No other Stream subclass in the shared framework adds a
+@@ -1545,7 +1550,19 @@ void ClassLoader::VerifySandboxedStreamSlots(MethodTable* pMT)
+ {
+     STANDARD_VM_CONTRACT;
+ 
+-    if (pMT->IsInterface() || !AssemblyBinder::IsSandboxedModule(pMT->GetModule()))
++    // Whether pClassMT is, or derives from, a class from a sandboxed module
++    auto isOrDerivesFromSandboxed = [](MethodTable * pClassMT)
++    {
++        for (; pClassMT != NULL; pClassMT = pClassMT->GetParentMethodTable())
++        {
++            if (!pClassMT->GetModule()->IsSystem() && AssemblyBinder::IsSandboxedModule(pClassMT->GetModule()))
++                return true;
++        }
++
++        return false;
++    };
++
++    if (pMT->IsInterface() || !isOrDerivesFromSandboxed(pMT))
+         return;
+ 
+     MethodTable * pStreamMT = CoreLibBinder::GetClass(CLASS__STREAM);
+@@ -1611,7 +1628,7 @@ void ClassLoader::VerifySandboxedStreamSlots(MethodTable* pMT)
+             continue;
+ 
+         MethodDesc * pMD = pMT->GetMethodDescForSlot(slot);
+-        if (AssemblyBinder::IsSandboxedModule(pMD->GetModule()))
++        if (!pMD->GetModule()->IsSystem() && isOrDerivesFromSandboxed(pMD->GetMethodTable()))
+         {
+             StackSString member;
+             TypeString::AppendType(member, TypeHandle(pGuardedMD->GetMethodTable()));
+diff --git a/src/coreclr/vm/clsload.hpp b/src/coreclr/vm/clsload.hpp
+index dfe6ed834bb..a68c8592758 100644
+--- a/src/coreclr/vm/clsload.hpp
++++ b/src/coreclr/vm/clsload.hpp
+@@ -925,7 +925,8 @@ public:
+     static MethodTable* GetSandboxedStreamParent(Module* pModule, MethodTable* pParentMT);
+ 
+ private:
+-    // sbox: refuses a sandboxed type that puts its own code in a Stream slot trusted callers hand memory or streams through
++    // sbox: refuses a type, sandboxed or deriving from a sandboxed one, that puts its own code in a Stream slot trusted
++    // callers hand memory or streams through
+     static void VerifySandboxedStreamSlots(MethodTable* pMT);
+ 
+     // Phase CLASS_LOAD_EXACTPARENTS of class loading

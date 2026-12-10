@@ -1,0 +1,1038 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Thu, 10 Dec 2026 07:49:25 +0000
+Subject: sbox: JIT: Make loop cloning index the inner array it tested
+
+Loop cloning removes the bounds checks of a[i][j] in a loop over j, with
+a and i loop-invariant locals, behind cloning conditions that test the
+length of a[i] once, before the loop:
+
+    for (int j = 0; j < n; j++) { sum += a[i][j]; Use(sum); }
+
+    =>  if (a != null && (uint)i < a.Length && a[i] != null && n <= a[i].Length)
+            for (...) { sum += a[i][j]; Use(sum); }   // no bounds checks
+        else
+            for (...) { sum += a[i][j]; Use(sum); }   // checked
+
+a and i cannot change in the loop, but a[i] is an array element, and the
+fast loop reloads it on every iteration. Nothing ties the array it gets
+to the one whose length the conditions tested:
+
+- The loop itself may store a shorter array into a[i]: through a call, by
+  a[i] = x, or through another reference to the same outer array. This is
+  single-threaded code that must throw IndexOutOfRangeException on the
+  next iteration; the fast loop instead reads and writes past the end of
+  the shorter array.
+- Another thread may store a shorter array into a[i]. A racing load may
+  return the old or the new array, but an access must stay inside the
+  array it actually indexes; the fast loop walks the new array with the
+  old bound.
+
+The conditions themselves also loaded a[i] twice, once for the null check
+and once for the length.
+
+This is as old as loop cloning (it is in the first open source commit of
+CoreCLR) and upstream main still has it.
+
+The invariant, as for the CSE, RBO and strength reduction fixes before
+this: a bounds check, or a length used to justify removing one, must come
+from the same load as the object actually accessed.
+
+Fix: when the bounds check that cloning removes is on a[i] (the iteration
+variable indexes dimension 1), the loop choice conditions load a[i] once
+into a new local, null check and length check that local, and the fast
+loop indexes that local instead of reloading a[i]. Using one load for all
+iterations merges the loop's loads of a[i] with the one before the loop;
+the memory model allows that only if the loop cannot change a[i] and
+orders no load behind an acquire. So such an access is only cloned when
+the loop
+- makes no call, except to helpers that do not write the heap or run a
+  class constructor,
+- stores to no element of an array of references, and through no address
+  that is not an element of another array, an object field or a static,
+- has no volatile access, memory barrier or interlocked operation.
+Otherwise that access keeps its bounds checks; other cloning candidates
+of the loop are not affected.
+
+Also refuse, rather than clone with a stale bound:
+- a loop limit that is the length of an array element (a[i].Length);
+  not reached today, since the loop iteration analysis only accepts the
+  length of a local;
+- candidates where the loop variable indexes dimension 2 or deeper
+  (a[i][j][k] over k), whose conditions would need a[i][j] loaded once as
+  well. These were never cloned, since they need more condition blocks
+  than allowed, but they used to cancel cloning of the whole loop.
+
+Tests: JaggedLoopCloneSelfWrite (the loop body replaces a[i] by a call,
+a store and a store through an alias; must throw) and JaggedLoopCloneRace
+(another thread replaces a[i]; must not read past the array). Both fail
+without this change.
+
+Cost: over every framework assembly and the sbox engine assemblies
+(217k methods compiled PMI-style), one method's code changes:
+DefaultBinder.BindToMethod, whose paramOrder[i][j] = j loop is still
+cloned and now loads paramOrder[i] once (20 bytes smaller). No loop there
+loses its fast path, and compile time is unchanged within noise. The
+loops that do lose it index a[i] with the loop variable and also make a
+call, store a reference or touch volatile memory; they keep one bounds
+check per access (a row sum with a call per element measures the same,
+the call dominates). Loops that are still cloned no longer reload a[i]
+on every iteration: a jagged row copy runs 22% faster, a jagged matrix
+multiply is unchanged and 47 bytes smaller.
+---
+ src/coreclr/jit/compiler.h                    |  11 +
+ src/coreclr/jit/loopcloning.cpp               | 315 +++++++++++++++++-
+ src/coreclr/jit/loopcloning.h                 |  69 +++-
+ .../JaggedLoopCloneRace.cs                    | 130 ++++++++
+ .../JaggedLoopCloneRace.csproj                |  13 +
+ .../JaggedLoopCloneSelfWrite.cs               | 162 +++++++++
+ .../JaggedLoopCloneSelfWrite.csproj           |  13 +
+ 7 files changed, 706 insertions(+), 7 deletions(-)
+ create mode 100644 src/tests/JIT/Regression/JitBlue/JaggedLoopCloneRace/JaggedLoopCloneRace.cs
+ create mode 100644 src/tests/JIT/Regression/JitBlue/JaggedLoopCloneRace/JaggedLoopCloneRace.csproj
+ create mode 100644 src/tests/JIT/Regression/JitBlue/JaggedLoopCloneSelfWrite/JaggedLoopCloneSelfWrite.cs
+ create mode 100644 src/tests/JIT/Regression/JitBlue/JaggedLoopCloneSelfWrite/JaggedLoopCloneSelfWrite.csproj
+
+diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
+index 3c59248e684..23c965a6d50 100644
+--- a/src/coreclr/jit/compiler.h
++++ b/src/coreclr/jit/compiler.h
+@@ -9443,6 +9443,15 @@ public:
+         FlowGraphNaturalLoop* loop;
+         const bool            cloneForArrayBounds;
+         const bool            cloneForGDVTests;
++
++        // Cached result of optLoopMayModifyRefArrayElems for "loop".
++        enum
++        {
++            Unknown,
++            No,
++            Yes
++        } loopMayModifyRefArrayElems;
++
+         LoopCloneVisitorInfo(LoopCloneContext*     context,
+                              FlowGraphNaturalLoop* loop,
+                              Statement*            stmt,
+@@ -9453,11 +9462,13 @@ public:
+             , loop(loop)
+             , cloneForArrayBounds(cloneForArrayBounds)
+             , cloneForGDVTests(cloneForGDVTests)
++            , loopMayModifyRefArrayElems(Unknown)
+         {
+         }
+     };
+ 
+     bool optIsStackLocalInvariant(FlowGraphNaturalLoop* loop, unsigned lclNum);
++    bool optLoopMayModifyRefArrayElems(FlowGraphNaturalLoop* loop);
+     bool optCloningHeuristic(FlowGraphNaturalLoop* loop, LoopCloneContext* context);
+     bool optExtractArrIndex(GenTree* tree, ArrIndex* result, unsigned lhsNum, bool* topLevelIsFinal);
+     bool optExtractSpanIndex(GenTree* tree, SpanIndex* result);
+diff --git a/src/coreclr/jit/loopcloning.cpp b/src/coreclr/jit/loopcloning.cpp
+index af202348659..0a693ef6f20 100644
+--- a/src/coreclr/jit/loopcloning.cpp
++++ b/src/coreclr/jit/loopcloning.cpp
+@@ -85,6 +85,18 @@ GenTree* LC_Array::ToGenTree(Compiler* comp, BasicBlock* bb)
+         // Create a a[i][j][k].length type node.
+         GenTree* arr  = comp->gtNewLclvNode(arrIndex->arrLcl, comp->lvaTable[arrIndex->arrLcl].lvType);
+         int      rank = GetDimRank();
++
++        // a[i] is loaded once, by the condition that null checks it; the other conditions use that load.
++        // (See LC_InnerArray.)
++        const bool useInner = (inner != nullptr) && (rank == 1);
++        assert((inner == nullptr) || (rank <= 1));
++        if (useInner && !defInner)
++        {
++            assert(inner->tmpLcl != BAD_VAR_NUM);
++            rank = 0;
++            arr  = comp->gtNewLclvNode(inner->tmpLcl, TYP_REF);
++        }
++
+         for (int i = 0; i < rank; ++i)
+         {
+             GenTree* idx     = comp->gtNewLclvNode(arrIndex->indLcls[i], comp->lvaTable[arrIndex->indLcls[i]].lvType);
+@@ -101,6 +113,14 @@ GenTree* LC_Array::ToGenTree(Compiler* comp, BasicBlock* bb)
+             // without gtNewArrayIndexAddr (but it's a bit of verbose).
+             arr = comp->fgMorphTree(arr);
+         }
++
++        if (useInner && defInner)
++        {
++            assert((inner->tmpLcl != BAD_VAR_NUM) && (oper == None));
++            GenTree* store = comp->gtNewStoreLclVarNode(inner->tmpLcl, arr);
++            GenTree* use   = comp->gtNewLclvNode(inner->tmpLcl, TYP_REF);
++            arr            = comp->gtNewOperNode(GT_COMMA, TYP_REF, store, use);
++        }
+         // If asked for arrlen invoke arr length operator.
+         if (oper == ArrLen)
+         {
+@@ -477,6 +497,40 @@ JitExpandArrayStack<LC_Ident>* LoopCloneContext::EnsureObjDerefs(unsigned loopNu
+     return objDerefs[loopNum];
+ }
+ 
++//--------------------------------------------------------------------------------------------------
++// EnsureInnerArray - Get the inner array arrLcl[indLcl] of a loop, creating it if needed.
++//
++// Arguments:
++//      loopNum     the loop index.
++//      arrLcl      the outer array local.
++//      indLcl      the index local.
++//
++// Return Values:
++//      The inner array. All accesses of the loop through arrLcl[indLcl] share it, so the
++//      cloning conditions load arrLcl[indLcl] once.
++//
++LC_InnerArray* LoopCloneContext::EnsureInnerArray(unsigned loopNum, unsigned arrLcl, unsigned indLcl)
++{
++    if (innerArrays[loopNum] == nullptr)
++    {
++        innerArrays[loopNum] = new (alloc) JitExpandArrayStack<LC_InnerArray*>(alloc, 2);
++    }
++
++    JitExpandArrayStack<LC_InnerArray*>* const arrays = innerArrays[loopNum];
++    for (unsigned i = 0; i < arrays->Size(); i++)
++    {
++        LC_InnerArray* const inner = arrays->Get(i);
++        if ((inner->arrLcl == arrLcl) && (inner->indLcl == indLcl))
++        {
++            return inner;
++        }
++    }
++
++    LC_InnerArray* const inner = new (alloc) LC_InnerArray(arrLcl, indLcl);
++    arrays->Push(inner);
++    return inner;
++}
++
+ //--------------------------------------------------------------------------------------------------
+ // HasBlockConditions - Check if there are block level conditions for the loop.
+ //
+@@ -1022,12 +1076,21 @@ void LC_ArrayDeref::DeriveLevelConditions(JitExpandArrayStack<JitExpandArrayStac
+         LC_Array arrLen = array;
+         arrLen.oper     = LC_Array::ArrLen;
+         arrLen.dim      = level - 1;
++        if (arrLen.dim != 1)
++        {
++            arrLen.inner = nullptr;
++        }
+         (*conds)[level * 2 - 1]->Push(LC_Condition(GT_LT, LC_Expr(LC_Ident::CreateVar(Lcl(), TYP_INT)),
+                                                    LC_Expr(LC_Ident::CreateArrAccess(arrLen)), /*unsigned*/ true));
+ 
+-        // Push condition (a[i] != null)
++        // Push condition (a[i] != null). If the fast loop indexes a[i], this is where a[i] is loaded.
+         LC_Array arrTmp = array;
+         arrTmp.dim      = level;
++        if (level != 1)
++        {
++            arrTmp.inner = nullptr;
++        }
++        arrTmp.defInner = (arrTmp.inner != nullptr);
+         (*conds)[level * 2]->Push(
+             LC_Condition(GT_NE, LC_Expr(LC_Ident::CreateArrAccess(arrTmp)), LC_Expr(LC_Ident::CreateNull())));
+     }
+@@ -1255,6 +1318,14 @@ bool Compiler::optDeriveLoopCloningConditions(FlowGraphNaturalLoop* loop, LoopCl
+             return false;
+         }
+ 
++        // A limit such as a[i].Length would be reloaded on every iteration of the fast loop,
++        // so a cloning condition on one load of it would not bound the loop.
++        if (limitArrIndex->rank != 0)
++        {
++            JITDUMP("> ArrLen limit is not the length of a local\n");
++            return false;
++        }
++
+         LC_Array array(LC_Array::Jagged, limitArrIndex, LC_Array::None);
+         context->EnsureArrayDerefs(loop->GetIndex())->Push(array);
+     }
+@@ -1581,12 +1652,24 @@ bool Compiler::optDeriveLoopCloningConditions(FlowGraphNaturalLoop* loop, LoopCl
+             {
+                 LcJaggedArrayOptInfo* arrIndexInfo = optInfo->AsLcJaggedArrayOptInfo();
+                 LC_Array     arrLen(LC_Array::Jagged, &arrIndexInfo->arrIndex, arrIndexInfo->dim, LC_Array::ArrLen);
++                LC_Array     array(LC_Array::Jagged, &arrIndexInfo->arrIndex, arrIndexInfo->dim, LC_Array::None);
++
++                // The array indexed with the iteration variable is a[i]: test the length of
++                // the one load of a[i] the fast loop will index.
++                if (arrIndexInfo->dim > 0)
++                {
++                    assert(arrIndexInfo->dim == 1);
++                    arrIndexInfo->inner = context->EnsureInnerArray(loop->GetIndex(), arrIndexInfo->arrIndex.arrLcl,
++                                                                    arrIndexInfo->arrIndex.indLcls[0]);
++                    arrLen.inner = arrIndexInfo->inner;
++                    array.inner  = arrIndexInfo->inner;
++                }
++
+                 LC_Ident     arrLenIdent = LC_Ident::CreateArrAccess(arrLen);
+                 LC_Condition cond(opLimitCondition, LC_Expr(ident), LC_Expr(arrLenIdent));
+                 context->EnsureConditions(loop->GetIndex())->Push(cond);
+ 
+                 // Ensure that this array must be dereference-able, before executing the actual condition.
+-                LC_Array array(LC_Array::Jagged, &arrIndexInfo->arrIndex, arrIndexInfo->dim, LC_Array::None);
+                 context->EnsureArrayDerefs(loop->GetIndex())->Push(array);
+             }
+             break;
+@@ -1962,6 +2045,14 @@ void Compiler::optPerformStaticOptimizations(FlowGraphNaturalLoop*     loop,
+                 LcJaggedArrayOptInfo* arrIndexInfo = optInfo->AsLcJaggedArrayOptInfo();
+                 compCurBB                          = arrIndexInfo->arrIndex.useBlock;
+ 
++                if ((arrIndexInfo->inner != nullptr) && (arrIndexInfo->inner->tmpLcl == BAD_VAR_NUM))
++                {
++                    // There are no loop choice conditions to load the inner array (see LC_InnerArray),
++                    // so its length was not tested: keep the bounds checks.
++                    assert(!"Jagged inner array without cloning conditions");
++                    break;
++                }
++
+                 // Remove all bounds checks for this array up to (and including) `arrIndexInfo->dim`. So, if that is 1,
+                 // Remove rank 0 and 1 bounds checks.
+ 
+@@ -2008,6 +2099,25 @@ void Compiler::optPerformStaticOptimizations(FlowGraphNaturalLoop*     loop,
+                     }
+                 }
+ 
++                if (arrIndexInfo->inner != nullptr)
++                {
++                    // The fast loop indexes the inner array whose length the cloning conditions tested,
++                    // instead of reloading a[i]: COMMA(NOP, IND(a[i])) becomes COMMA(NOP, tmp). The loop
++                    // does not change a[i] (see optCanOptimizeByLoopCloning), so this only merges the
++                    // reads of a[i] in the loop with the read in the conditions.
++                    assert(arrIndexInfo->dim == 1);
++                    GenTree* const outerAccess = arrIndexInfo->arrIndex.bndsChks[0];
++                    assert(outerAccess->OperIs(GT_COMMA) && !outerAccess->gtGetOp1()->OperIs(GT_BOUNDS_CHECK));
++                    assert(outerAccess->gtGetOp2()->OperIs(GT_IND) && outerAccess->TypeIs(TYP_REF));
++
++                    outerAccess->AsOp()->gtOp2 = gtNewLclvNode(arrIndexInfo->inner->tmpLcl, TYP_REF);
++                    gtUpdateStmtSideEffects(arrIndexInfo->stmt);
++
++                    JITDUMP("Use V%02u for the inner array in [%06u]:\n", arrIndexInfo->inner->tmpLcl,
++                            dspTreeID(outerAccess));
++                    DISPSTMT(arrIndexInfo->stmt);
++                }
++
+                 DBEXEC(dynamicPath, optDebugLogLoopCloning(arrIndexInfo->arrIndex.useBlock, arrIndexInfo->stmt));
+             }
+             break;
+@@ -2394,6 +2504,24 @@ void Compiler::optCloneLoop(FlowGraphNaturalLoop* loop, LoopCloneContext* contex
+         return BasicBlockVisit::Continue;
+     });
+ 
++    // Allocate the locals that hold the inner arrays the fast loop indexes; the
++    // loop choice conditions load them.
++    JitExpandArrayStack<LC_InnerArray*>* const innerArrays = context->GetInnerArrays(loop->GetIndex());
++    if (innerArrays != nullptr)
++    {
++        for (unsigned i = 0; i < innerArrays->Size(); i++)
++        {
++            LC_InnerArray* const inner = innerArrays->Get(i);
++            assert(inner->tmpLcl == BAD_VAR_NUM);
++            const unsigned tmpLcl = lvaGrabTemp(/* shortLifetime */ false DEBUGARG("loop cloning inner array"));
++
++            lvaGetDesc(tmpLcl)->lvType = TYP_REF;
++            inner->tmpLcl              = tmpLcl;
++            JITDUMP("V%02u[V%02u] is loaded once into V%02u for the fast loop\n", inner->arrLcl, inner->indLcl,
++                    inner->tmpLcl);
++        }
++    }
++
+     // Perform the static optimizations on the fast path.
+     optPerformStaticOptimizations(loop, context DEBUGARG(true));
+ 
+@@ -2470,6 +2598,137 @@ bool Compiler::optIsStackLocalInvariant(FlowGraphNaturalLoop* loop, unsigned lcl
+     return true;
+ }
+ 
++//-------------------------------------------------------------------------
++// optLoopMayModifyRefArrayElems: Can a loop change an element of an array of
++//   references, or does it order its loads behind an acquire?
++//
++// Arguments:
++//      loop - The loop.
++//
++// Return Value:
++//      False if one load of an element of an array of references, made before
++//      the loop, may stand for all loads of that element in the loop: the loop
++//      stores to no such element, makes no call that may, and has no volatile
++//      access, barrier or interlocked operation that later loads must follow.
++//      True otherwise.
++//
++// Notes:
++//      This is a distillation of the memory side effects value numbering
++//      computes for loops (optComputeLoopSideEffectsOfBlock), which are not
++//      available yet. Stores to fields and to elements of arrays of other element
++//      types do not change an element of an array of references; any other
++//      store to memory might.
++//
++bool Compiler::optLoopMayModifyRefArrayElems(FlowGraphNaturalLoop* loop)
++{
++    class Visitor final : public GenTreeVisitor<Visitor>
++    {
++    public:
++        enum
++        {
++            DoPreOrder = true,
++        };
++
++        Visitor(Compiler* comp)
++            : GenTreeVisitor<Visitor>(comp)
++        {
++        }
++
++        fgWalkResult PreOrderVisit(GenTree** use, GenTree* user)
++        {
++            return MayModifyRefArrayElems(*use) ? WALK_ABORT : WALK_CONTINUE;
++        }
++
++    private:
++        bool MayModifyRefArrayElems(GenTree* tree)
++        {
++            switch (tree->OperGet())
++            {
++                case GT_STORE_LCL_VAR:
++                case GT_STORE_LCL_FLD:
++                    return false;
++
++                case GT_IND:
++                case GT_BLK:
++                    return tree->AsIndir()->IsVolatile();
++
++                case GT_STOREIND:
++                case GT_STORE_BLK:
++                {
++                    if (tree->AsIndir()->IsVolatile())
++                    {
++                        return true;
++                    }
++
++                    GenTree* const  addr    = tree->AsIndir()->Addr()->gtEffectiveVal();
++                    GenTreeArrAddr* arrAddr = nullptr;
++                    if (addr->IsArrayAddr(&arrAddr))
++                    {
++                        return arrAddr->GetElemType() == TYP_REF;
++                    }
++
++                    GenTree*  baseAddr = nullptr;
++                    FieldSeq* fldSeq   = nullptr;
++                    ssize_t   offset   = 0;
++                    return !addr->IsFieldAddr(m_compiler, &baseAddr, &fldSeq, &offset);
++                }
++
++                case GT_CALL:
++                {
++                    GenTreeCall* const call = tree->AsCall();
++                    if (!call->IsHelperCall())
++                    {
++                        return true;
++                    }
++
++                    CorInfoHelpFunc const helper = call->GetHelperNum();
++                    if (Compiler::s_helperCallProperties.MutatesHeap(helper))
++                    {
++                        return true;
++                    }
++
++                    // A class constructor may run, unless the call was found not to run one.
++                    return Compiler::s_helperCallProperties.MayRunCctor(helper) &&
++                           ((call->gtFlags & GTF_CALL_HOISTABLE) == 0);
++                }
++
++#ifdef FEATURE_HW_INTRINSICS
++                case GT_HWINTRINSIC:
++                    return tree->AsHWIntrinsic()->OperIsMemoryStoreOrBarrier();
++#endif
++
++                case GT_KEEPALIVE:
++                case GT_GCPOLL:
++                case GT_INTRINSIC:
++                    return false;
++
++                default:
++                    // Interlocked operations, barriers, any store not handled above, and
++                    // anything else that may run other code (patchpoints, async suspension).
++                    return tree->OperRequiresAsgFlag() || tree->OperRequiresCallFlag(m_compiler);
++            }
++        }
++    };
++
++    Visitor visitor(this);
++
++    BasicBlockVisit const result = loop->VisitLoopBlocks([&visitor](BasicBlock* block) {
++        for (Statement* const stmt : block->Statements())
++        {
++            if (visitor.WalkTree(stmt->GetRootNodePointer(), nullptr) == WALK_ABORT)
++            {
++                JITDUMP(FMT_STMT " in " FMT_BB " may change an element of an array of references\n", stmt->GetID(),
++                        block->bbNum);
++                return BasicBlockVisit::Abort;
++            }
++        }
++
++        return BasicBlockVisit::Continue;
++    });
++
++    return result == BasicBlockVisit::Abort;
++}
++
+ //---------------------------------------------------------------------------------------------------------------
+ //  optExtractArrIndex: Try to extract the array index from "tree".
+ //
+@@ -2872,6 +3131,58 @@ Compiler::fgWalkResult Compiler::optCanOptimizeByLoopCloning(GenTree* tree, Loop
+                         return WALK_SKIP_SUBTREES;
+                     }
+                 }
++
++                // For dim > 0 the array indexed with the iteration variable is not a local but an
++                // element of one, a[i] in a[i][j]: the fast loop would remove the bounds check on
++                // a[i] it reloads every iteration, while the cloning conditions only tested the
++                // length of the a[i] they loaded. A store in the loop or on another thread can make
++                // those different arrays. So the cloning conditions load a[i] once and the fast
++                // loop uses that load (see LC_InnerArray), which merges the loop's reads of a[i]
++                // with that one: only valid if the loop cannot change a[i].
++                if (dim > 0)
++                {
++                    if (dim > 1)
++                    {
++                        // a[i][j] is an array element as well; only a[i] can be loaded once.
++                        JITDUMP("Not cloning for dim %u of a jagged array\n", dim);
++                        return WALK_SKIP_SUBTREES;
++                    }
++
++                    // The fast loop replaces this load of a[i] (see optPerformStaticOptimizations),
++                    // so make sure that is all it is.
++                    GenTree* const  outerAccess = arrIndex.bndsChks[0];
++                    GenTree* const  outerLoad   = outerAccess->gtGetOp2();
++                    GenTreeArrAddr* arrAddr     = nullptr;
++                    GenTree*        arrBase     = nullptr;
++                    if (outerAccess->TypeIs(TYP_REF) && outerLoad->OperIs(GT_IND) && outerLoad->TypeIs(TYP_REF) &&
++                        !outerLoad->AsIndir()->IsVolatile() && ((outerLoad->gtFlags & (GTF_ASG | GTF_CALL)) == 0) &&
++                        outerLoad->AsIndir()->Addr()->IsArrayAddr(&arrAddr) && (arrAddr->GetElemType() == TYP_REF) &&
++                        arrAddr->Addr()->OperIs(GT_ADD))
++                    {
++                        arrBase = arrAddr->Addr()->gtGetOp1();
++                    }
++
++                    if ((arrBase == nullptr) || !arrBase->OperIs(GT_LCL_VAR) ||
++                        (arrBase->AsLclVar()->GetLclNum() != arrIndex.arrLcl))
++                    {
++                        JITDUMP("Inner array load [%06u] not recognized\n", dspTreeID(outerLoad));
++                        return WALK_SKIP_SUBTREES;
++                    }
++
++                    if (info->loopMayModifyRefArrayElems == LoopCloneVisitorInfo::Unknown)
++                    {
++                        info->loopMayModifyRefArrayElems = optLoopMayModifyRefArrayElems(info->loop)
++                                                               ? LoopCloneVisitorInfo::Yes
++                                                               : LoopCloneVisitorInfo::No;
++                    }
++
++                    if (info->loopMayModifyRefArrayElems == LoopCloneVisitorInfo::Yes)
++                    {
++                        JITDUMP("Loop " FMT_LP " may change V%02u[V%02u]\n", info->loop->GetIndex(), arrIndex.arrLcl,
++                                arrIndex.indLcls[0]);
++                        return WALK_SKIP_SUBTREES;
++                    }
++                }
+ #ifdef DEBUG
+                 if (verbose)
+                 {
+diff --git a/src/coreclr/jit/loopcloning.h b/src/coreclr/jit/loopcloning.h
+index e80c8aafb9c..b0a87cd5e7e 100644
+--- a/src/coreclr/jit/loopcloning.h
++++ b/src/coreclr/jit/loopcloning.h
+@@ -321,23 +321,47 @@ struct LcMdArrayOptInfo : public LcOptInfo
+     }
+ };
+ 
++/**
++ *
++ * An inner array of a jagged array access, a[i] in a[i][j], whose length the cloning conditions
++ * test. a[i] is an array element, so the loop body or another thread can replace it at any time;
++ * a length tested on one load of it says nothing about the array another load returns. So the
++ * cloning conditions load a[i] once into "tmpLcl", test that array, and the fast loop indexes
++ * "tmpLcl" instead of reloading a[i].
++ */
++struct LC_InnerArray
++{
++    unsigned arrLcl; // The outer array local, "a"
++    unsigned indLcl; // The index local of the outer array, "i"
++    unsigned tmpLcl; // The local that holds a[i] for the cloning conditions and the fast loop
++
++    LC_InnerArray(unsigned arrLcl, unsigned indLcl)
++        : arrLcl(arrLcl)
++        , indLcl(indLcl)
++        , tmpLcl(BAD_VAR_NUM)
++    {
++    }
++};
++
+ /**
+  *
+  * Optimization info for a jagged array.
+  */
+ struct LcJaggedArrayOptInfo : public LcOptInfo
+ {
+-    unsigned dim;        // "dim" represents up to what level of the rank this optimization applies to.
+-                         //    For example, a[i][j][k] could be the jagged array but if "dim" is 2,
+-                         //    then this node is treated as though it were a[i][j]
+-    ArrIndex   arrIndex; // ArrIndex representation of the array.
+-    Statement* stmt;     // "stmt" where the optimization opportunity occurs.
++    unsigned dim;            // "dim" represents up to what level of the rank this optimization applies to.
++                             //    For example, a[i][j][k] could be the jagged array but if "dim" is 2,
++                             //    then this node is treated as though it were a[i][j]
++    ArrIndex       arrIndex; // ArrIndex representation of the array.
++    Statement*     stmt;     // "stmt" where the optimization opportunity occurs.
++    LC_InnerArray* inner;    // For "dim" 1, the array the fast loop indexes in place of a[i]
+ 
+     LcJaggedArrayOptInfo(ArrIndex& arrIndex, unsigned dim, Statement* stmt)
+         : LcOptInfo(LcJaggedArray)
+         , dim(dim)
+         , arrIndex(arrIndex)
+         , stmt(stmt)
++        , inner(nullptr)
+     {
+     }
+ };
+@@ -446,6 +470,11 @@ struct LC_Array
+ 
+     OperType oper;
+ 
++    // If not null, a[i] (dim 1) stands for inner->tmpLcl; "defInner" says this is the
++    // condition that loads a[i] into it.
++    LC_InnerArray* inner;
++    bool           defInner;
++
+ #ifdef DEBUG
+     void Print()
+     {
+@@ -454,6 +483,10 @@ struct LC_Array
+         {
+             printf(".Length");
+         }
++        if (inner != nullptr)
++        {
++            printf(defInner ? " (into V%02u)" : " (V%02u)", inner->tmpLcl);
++        }
+     }
+ #endif
+ 
+@@ -462,6 +495,8 @@ struct LC_Array
+              //     Example 2: a[0][1][2] and dim = -1 implies a[0][1][2].length
+     LC_Array()
+         : type(Invalid)
++        , inner(nullptr)
++        , defInner(false)
+         , dim(-1)
+     {
+     }
+@@ -469,6 +504,8 @@ struct LC_Array
+         : type(type)
+         , arrIndex(arrIndex)
+         , oper(oper)
++        , inner(nullptr)
++        , defInner(false)
+         , dim(dim)
+     {
+     }
+@@ -477,6 +514,8 @@ struct LC_Array
+         : type(type)
+         , arrIndex(arrIndex)
+         , oper(oper)
++        , inner(nullptr)
++        , defInner(false)
+         , dim(-1)
+     {
+     }
+@@ -493,6 +532,12 @@ struct LC_Array
+             return false;
+         }
+ 
++        // A condition that loads the inner array is not interchangeable with one that only uses it.
++        if ((inner != that.inner) || (defInner != that.defInner))
++        {
++            return false;
++        }
++
+         // If the dim ranks are not matching, quit.
+         int rank1 = GetDimRank();
+         int rank2 = that.GetDimRank();
+@@ -997,6 +1042,9 @@ struct LoopCloneContext
+     // The array of block levels of conditions for each loop. (loop x level x conditions)
+     jitstd::vector<JitExpandArrayStack<JitExpandArrayStack<LC_Condition>*>*> blockConditions;
+ 
++    // The inner arrays (a[i] in a[i][j]) the fast path of each loop indexes. (loop x inner arrays)
++    jitstd::vector<JitExpandArrayStack<LC_InnerArray*>*> innerArrays;
++
+     jitstd::vector<NaturalLoopIterInfo*> iterInfo;
+ 
+     LoopCloneContext(unsigned loopCount, CompAllocator alloc)
+@@ -1006,6 +1054,7 @@ struct LoopCloneContext
+         , arrayDerefs(alloc)
+         , objDerefs(alloc)
+         , blockConditions(alloc)
++        , innerArrays(alloc)
+         , iterInfo(alloc)
+     {
+         optInfo.resize(loopCount, nullptr);
+@@ -1013,12 +1062,22 @@ struct LoopCloneContext
+         arrayDerefs.resize(loopCount, nullptr);
+         objDerefs.resize(loopCount, nullptr);
+         blockConditions.resize(loopCount, nullptr);
++        innerArrays.resize(loopCount, nullptr);
+         iterInfo.resize(loopCount, nullptr);
+     }
+ 
+     NaturalLoopIterInfo* GetLoopIterInfo(unsigned loopNum);
+     void                 SetLoopIterInfo(unsigned loopNum, NaturalLoopIterInfo* info);
+ 
++    // Get the inner array a[i] (arrLcl[indLcl]) for loop "loopNum", creating it if needed.
++    LC_InnerArray* EnsureInnerArray(unsigned loopNum, unsigned arrLcl, unsigned indLcl);
++
++    // Get the inner arrays of loop "loopNum", or nullptr if it has none.
++    JitExpandArrayStack<LC_InnerArray*>* GetInnerArrays(unsigned loopNum)
++    {
++        return innerArrays[loopNum];
++    }
++
+     // Evaluate conditions into a JTRUE stmt and put it in a new block after `insertAfter`.
+     // `totalCondsInChain` is the combined cond block count across all calls for one cloning op,
+     // used to make the chain's cumulative fast-path probability match `fastPathWeightScaleFactor`.
+diff --git a/src/tests/JIT/Regression/JitBlue/JaggedLoopCloneRace/JaggedLoopCloneRace.cs b/src/tests/JIT/Regression/JitBlue/JaggedLoopCloneRace/JaggedLoopCloneRace.cs
+new file mode 100644
+index 00000000000..7129b0e96c2
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/JaggedLoopCloneRace/JaggedLoopCloneRace.cs
+@@ -0,0 +1,130 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// Loop cloning removes the bounds checks on a[i][j] in a loop over j after
++// testing the length of a[i] once, before the loop. a[i] is an array element
++// that another thread may replace at any time, so the fast loop may only skip
++// the checks on the array whose length it tested. It used to reload a[i] on
++// every iteration, so a racing store of a shorter array made it read past the
++// end of that array.
++
++namespace JaggedLoopCloneRace;
++
++using System;
++using System.Runtime.CompilerServices;
++using System.Threading;
++using Xunit;
++
++public class JaggedLoopCloneRace
++{
++    private static volatile bool s_stop;
++    private static volatile string s_failure;
++    private static char s_sink;
++
++    private static char[] NewFilled(int length, char value)
++    {
++        var a = new char[length];
++        Array.Fill(a, value);
++        return a;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void Use(char c) => s_sink = c;
++
++    // The call keeps a[i] from being loaded once by anything else.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static int ReadWithCall(char[][] a, int i, int n)
++    {
++        int bad = 0;
++        for (int j = 0; j < n; j++)
++        {
++            char c = a[i][j];
++            Use(c);
++            if (c != 'L')
++                bad = c;
++        }
++        return bad;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static int Read(char[][] a, int i, int n)
++    {
++        int bad = 0;
++        for (int j = 0; j < n; j++)
++        {
++            char c = a[i][j];
++            if (c != 'L')
++                bad = c;
++        }
++        return bad;
++    }
++
++    private static void Victim(char[][] a, bool withCall)
++    {
++        while (!s_stop)
++        {
++            try
++            {
++                int bad = withCall ? ReadWithCall(a, 0, 100) : Read(a, 0, 100);
++                if (bad != 0)
++                {
++                    s_failure = $"read outside the array: 0x{bad:X}";
++                    s_stop = true;
++                }
++            }
++            catch (IndexOutOfRangeException)
++            {
++            }
++        }
++    }
++
++    private static void Swapper(char[][] a)
++    {
++        char[] big = NewFilled(200, 'L');
++        while (!s_stop)
++        {
++            // A short array with a canary right after it, then the long array.
++            char[] small = NewFilled(33, 'L');
++            char[] canary = NewFilled(256, 'C');
++            a[0] = small;
++            a[0] = big;
++            GC.KeepAlive(canary);
++        }
++    }
++
++    [Fact]
++    public static int TestEntryPoint()
++    {
++        if (Environment.ProcessorCount < 2)
++        {
++            return 100;
++        }
++
++        var threads = new Thread[8];
++        for (int i = 0; i < threads.Length; i += 2)
++        {
++            var a = new char[][] { NewFilled(200, 'L') };
++            bool withCall = (i & 2) == 0;
++            threads[i] = new Thread(() => Victim(a, withCall));
++            threads[i + 1] = new Thread(() => Swapper(a));
++        }
++
++        foreach (Thread t in threads)
++            t.Start();
++
++        // Without the fix this fails within milliseconds.
++        Thread.Sleep(2000);
++        s_stop = true;
++
++        foreach (Thread t in threads)
++            t.Join();
++
++        if (s_failure != null)
++        {
++            Console.WriteLine(s_failure);
++            return 101;
++        }
++
++        return 100;
++    }
++}
+diff --git a/src/tests/JIT/Regression/JitBlue/JaggedLoopCloneRace/JaggedLoopCloneRace.csproj b/src/tests/JIT/Regression/JitBlue/JaggedLoopCloneRace/JaggedLoopCloneRace.csproj
+new file mode 100644
+index 00000000000..0f35c3ab58b
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/JaggedLoopCloneRace/JaggedLoopCloneRace.csproj
+@@ -0,0 +1,13 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <Optimize>True</Optimize>
++    <!-- Needed for CLRTestEnvironmentVariable -->
++    <RequiresProcessIsolation>true</RequiresProcessIsolation>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="$(MSBuildProjectName).cs" />
++
++    <!-- Optimize the racing methods on their first call -->
++    <CLRTestEnvironmentVariable Include="DOTNET_TieredCompilation" Value="0" />
++  </ItemGroup>
++</Project>
+diff --git a/src/tests/JIT/Regression/JitBlue/JaggedLoopCloneSelfWrite/JaggedLoopCloneSelfWrite.cs b/src/tests/JIT/Regression/JitBlue/JaggedLoopCloneSelfWrite/JaggedLoopCloneSelfWrite.cs
+new file mode 100644
+index 00000000000..86242429bd3
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/JaggedLoopCloneSelfWrite/JaggedLoopCloneSelfWrite.cs
+@@ -0,0 +1,162 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// Loop cloning removes the bounds checks on a[i][j] in a loop over j after
++// testing the length of a[i] once, before the loop. a[i] is an array element:
++// if the loop body stores a shorter array into it, the next iteration must index
++// the new array and throw IndexOutOfRangeException. The fast loop used to reload
++// a[i] on every iteration but skip its bounds check, so it read and wrote past
++// the end of the shorter array instead.
++
++namespace JaggedLoopCloneSelfWrite;
++
++using System;
++using System.Runtime.CompilerServices;
++using Xunit;
++
++public class JaggedLoopCloneSelfWrite
++{
++    private const int Length = 100;
++    private const int Count = 40;
++    private const int ReplaceAt = 3;
++
++    private static char[][] s_outer;
++    private static char[] s_small;
++    private static char[] s_canary;
++
++    private static void Reset(out char[][] outer)
++    {
++        outer = new char[][] { NewFilled(Length, 'L') };
++        s_outer = outer;
++
++        // A short array with another one right after it.
++        s_small = NewFilled(4, 'S');
++        s_canary = NewFilled(64, 'C');
++    }
++
++    private static char[] NewFilled(int length, char value)
++    {
++        var a = new char[length];
++        Array.Fill(a, value);
++        return a;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void Replace(int j)
++    {
++        if (j == ReplaceAt)
++            s_outer[0] = s_small;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static int ReadReplacedByCall(char[][] a, int i, int n)
++    {
++        int sum = 0;
++        for (int j = 0; j < n; j++)
++        {
++            sum += a[i][j];
++            Replace(j);
++        }
++        return sum;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void WriteReplacedByCall(char[][] a, int i, int n)
++    {
++        for (int j = 0; j < n; j++)
++        {
++            a[i][j] = 'W';
++            Replace(j);
++        }
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static int ReadReplacedByStore(char[][] a, int i, int n, char[] small)
++    {
++        int sum = 0;
++        for (int j = 0; j < n; j++)
++        {
++            sum += a[i][j];
++            if (j == ReplaceAt)
++                a[i] = small;
++        }
++        return sum;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void WriteReplacedByAlias(char[][] a, char[][] b, int i, int n, char[] small)
++    {
++        for (int j = 0; j < n; j++)
++        {
++            a[i][j] = 'W';
++            if (j == ReplaceAt)
++                b[i] = small;
++        }
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static int ReadNotReplaced(char[][] a, int i, int n)
++    {
++        int sum = 0;
++        for (int j = 0; j < n; j++)
++        {
++            sum += a[i][j];
++        }
++        return sum;
++    }
++
++    private static bool ThrowsAfterReplace(Action access, string name)
++    {
++        try
++        {
++            access();
++            Console.WriteLine($"{name}: no IndexOutOfRangeException");
++            return false;
++        }
++        catch (IndexOutOfRangeException)
++        {
++        }
++
++        // Nothing may have been written past the short array.
++        foreach (char c in s_canary)
++        {
++            if (c != 'C')
++            {
++                Console.WriteLine($"{name}: wrote past the end of the array: 0x{(int)c:X}");
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    [Fact]
++    public static int TestEntryPoint()
++    {
++        bool ok = true;
++        for (int round = 0; round < 3; round++)
++        {
++            Reset(out char[][] a);
++            ok &= ThrowsAfterReplace(() => ReadReplacedByCall(a, 0, Count), "ReadReplacedByCall");
++
++            Reset(out a);
++            ok &= ThrowsAfterReplace(() => WriteReplacedByCall(a, 0, Count), "WriteReplacedByCall");
++
++            Reset(out a);
++            ok &= ThrowsAfterReplace(() => ReadReplacedByStore(a, 0, Count, s_small), "ReadReplacedByStore");
++
++            Reset(out a);
++            ok &= ThrowsAfterReplace(() => WriteReplacedByAlias(a, a, 0, Count, s_small), "WriteReplacedByAlias");
++
++            Reset(out a);
++            int sum = ReadNotReplaced(a, 0, Count);
++            if (sum != Count * 'L')
++            {
++                Console.WriteLine($"ReadNotReplaced: {sum}");
++                ok = false;
++            }
++        }
++
++        return ok ? 100 : 101;
++    }
++}
+diff --git a/src/tests/JIT/Regression/JitBlue/JaggedLoopCloneSelfWrite/JaggedLoopCloneSelfWrite.csproj b/src/tests/JIT/Regression/JitBlue/JaggedLoopCloneSelfWrite/JaggedLoopCloneSelfWrite.csproj
+new file mode 100644
+index 00000000000..796ed3df4ac
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/JaggedLoopCloneSelfWrite/JaggedLoopCloneSelfWrite.csproj
+@@ -0,0 +1,13 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <Optimize>True</Optimize>
++    <!-- Needed for CLRTestEnvironmentVariable -->
++    <RequiresProcessIsolation>true</RequiresProcessIsolation>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="$(MSBuildProjectName).cs" />
++
++    <!-- Optimize the loops on their first call -->
++    <CLRTestEnvironmentVariable Include="DOTNET_TieredCompilation" Value="0" />
++  </ItemGroup>
++</Project>
