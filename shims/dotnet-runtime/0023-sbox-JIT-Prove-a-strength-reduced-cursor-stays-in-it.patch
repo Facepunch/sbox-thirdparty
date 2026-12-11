@@ -16,12 +16,57 @@ Use conservative VNs for the array length, the bound and the dominating
 compares the bound is checked against (EvaluateRelop gets the VN kind to
 use). Bounds that are the length of the same load, the common
 for (i = 0; i < a.Length; i++) shape, are still proven.
----
- src/coreclr/jit/inductionvariableopts.cpp | 21 +++++++++++++--------
- src/coreclr/jit/scev.cpp                  | 11 ++++++-----
- src/coreclr/jit/scev.h                    |  2 +-
- 3 files changed, 20 insertions(+), 14 deletions(-)
 
+Scalar evolution also proves that an add recurrence does not overflow
+before the loop exits, and that the lower bound of a trip count is at
+most its upper bound, from dominating compares matched by VN. Both
+ComputeExitNotTakenCount and MayOverflowBeforeExit asked with liberal
+VNs, so for a bound read from a local holding a racy load the proof
+could come from a compare on another load of the same location:
+
+    int n = h.n;                    // not merged by CSE
+    if (h.n >= 2)                   // proves 1 <= n
+    {
+        int i = 0;
+        do { ... i++; } while (i < n);
+    }
+
+With n = 0 and the reload at 3, the loop was made to count n - 1 = -1
+down to 0 and ran 2^32 times instead of once. Stock 11.0.1 does this,
+and with an array access in the body its cloned fast path, which checks
+only arr.Length >= n, then reads past the array. Both now relate the
+relop through conservative VNs when either side reads a racy local, and
+otherwise, as RBO does, match a dominating compare that reads such a
+local only through its conservative VN. RacyLoopTripCount counts the
+iterations of that loop; it touches no array.
+---
+ src/coreclr/jit/compiler.h                    |   4 +
+ src/coreclr/jit/inductionvariableopts.cpp     |  21 ++-
+ src/coreclr/jit/scev.cpp                      |  41 ++++-
+ src/coreclr/jit/scev.h                        |   2 +-
+ .../RacyLoopTripCount/RacyLoopTripCount.cs    | 159 ++++++++++++++++++
+ .../RacyLoopTripCount.csproj                  |  13 ++
+ 6 files changed, 222 insertions(+), 18 deletions(-)
+ create mode 100644 src/tests/JIT/Regression/JitBlue/RacyLoopTripCount/RacyLoopTripCount.cs
+ create mode 100644 src/tests/JIT/Regression/JitBlue/RacyLoopTripCount/RacyLoopTripCount.csproj
+
+diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
+index 543bbca7f38..a49d777982a 100644
+--- a/src/coreclr/jit/compiler.h
++++ b/src/coreclr/jit/compiler.h
+@@ -8039,8 +8039,12 @@ protected:
+ 
+     bool optIsCSEcandidate(GenTree* tree, bool isReturn = false);
+ 
++public:
++    // Also used by value numbering's reachability check and by scalar evolution.
+     bool optReadsLoadedLocal(GenTree* tree, ValueNum* loadVN = nullptr);
+ 
++protected:
++
+     // lclNumIsTrueCSE returns true if the LclVar was introduced by the CSE phase of the compiler
+     //
+     bool lclNumIsTrueCSE(unsigned lclNum) const
 diff --git a/src/coreclr/jit/inductionvariableopts.cpp b/src/coreclr/jit/inductionvariableopts.cpp
 index cbc9751324e..590d3d70d49 100644
 --- a/src/coreclr/jit/inductionvariableopts.cpp
@@ -71,7 +116,7 @@ index cbc9751324e..590d3d70d49 100644
                  return true;
              }
 diff --git a/src/coreclr/jit/scev.cpp b/src/coreclr/jit/scev.cpp
-index 4f81d66a4e5..46f54f8b682 100644
+index 4f81d66a4e5..29faedcab50 100644
 --- a/src/coreclr/jit/scev.cpp
 +++ b/src/coreclr/jit/scev.cpp
 @@ -1511,7 +1511,8 @@ static const char* RelopEvaluationResultString(RelopEvaluationResult result)
@@ -93,22 +138,67 @@ index 4f81d66a4e5..46f54f8b682 100644
  {
      if (m_compiler->vnStore->IsVNConstant(vn))
      {
-@@ -1556,12 +1557,12 @@ RelopEvaluationResult ScalarEvolutionContext::EvaluateRelop(ValueNum vn)
+@@ -1556,12 +1557,20 @@ RelopEvaluationResult ScalarEvolutionContext::EvaluateRelop(ValueNum vn)
              continue;
          }
  
 -        // We can use liberal VNs here, as bounds checks are not yet
 -        // manifest explicitly as relops.
 +        // Callers proving something about values another thread may change
-+        // (e.g. that an array is long enough) ask for conservative VNs.
++        // (e.g. that an array is long enough) ask for conservative VNs. With
++        // liberal VNs, as in RBO, a compare that reads a local holding a racy
++        // load is only related through its conservative VN (see
++        // optReadsLoadedLocal): its liberal VN is shared with compares on other
++        // loads of the same location. The relop itself then reads no such
++        // local, so its VN is the same under both kinds.
          //
++        const ValueNumKind domVnk =
++            ((vnk == VNK_Liberal) && m_compiler->optReadsLoadedLocal(domCmpTree)) ? VNK_Conservative : vnk;
++
          RelopImplicationInfo rii;
          rii.treeNormVN   = vn;
 -        rii.domCmpNormVN = m_compiler->vnStore->VNLiberalNormalValue(domCmpTree->gtVNPair);
-+        rii.domCmpNormVN = m_compiler->vnStore->VNNormalValue(domCmpTree->GetVN(vnk));
++        rii.domCmpNormVN = m_compiler->vnStore->VNNormalValue(domCmpTree->GetVN(domVnk));
  
          m_compiler->optRelopImpliesRelop(&rii);
  
+@@ -1683,8 +1692,13 @@ bool ScalarEvolutionContext::MayOverflowBeforeExit(ScevAddRec* lhs, Scev* rhs, V
+     ValueNumPair steppedValVNP = MaterializeVN(steppedVal);
+ 
+     ValueNumPair rhsVNP = MaterializeVN(rhs);
+-    ValueNum relop = m_compiler->vnStore->VNForFunc(TYP_INT, exitOp, steppedValVNP.GetLiberal(), rhsVNP.GetLiberal());
+-    RelopEvaluationResult result = EvaluateRelop(relop);
++
++    // A bound read from a local holding a racy load (n = h.n) has the liberal VN
++    // of every load of h.n; a compare on another of those loads proves nothing
++    // about it (see EvaluateRelop).
++    const ValueNumKind vnk = (steppedValVNP.BothEqual() && rhsVNP.BothEqual()) ? VNK_Liberal : VNK_Conservative;
++    ValueNum relop = m_compiler->vnStore->VNForFunc(TYP_INT, exitOp, steppedValVNP.Get(vnk), rhsVNP.Get(vnk));
++    RelopEvaluationResult result = EvaluateRelop(relop, vnk);
+     return result != RelopEvaluationResult::True;
+ }
+ 
+@@ -2014,9 +2028,18 @@ Scev* ScalarEvolutionContext::ComputeExitNotTakenCount(BasicBlock* exiting)
+         return nullptr;
+     }
+ 
++    // As in MayOverflowBeforeExit, a bound that reads a local holding a racy load
++    // is only related to dominating compares through conservative VNs.
++    const ValueNumKind vnk =
++        (lowerBoundVNP.BothEqual() && upperBoundVNP.BothEqual()) ? VNK_Liberal : VNK_Conservative;
++    if ((lowerBoundVNP.Get(vnk) == ValueNumStore::NoVN) || (upperBoundVNP.Get(vnk) == ValueNumStore::NoVN))
++    {
++        return nullptr;
++    }
++
+     ValueNum relop =
+-        m_compiler->vnStore->VNForFunc(TYP_INT, relopFunc, lowerBoundVNP.GetLiberal(), upperBoundVNP.GetLiberal());
+-    RelopEvaluationResult result = EvaluateRelop(relop);
++        m_compiler->vnStore->VNForFunc(TYP_INT, relopFunc, lowerBoundVNP.Get(vnk), upperBoundVNP.Get(vnk));
++    RelopEvaluationResult result = EvaluateRelop(relop, vnk);
+     JITDUMP(": %s\n", RelopEvaluationResultString(result));
+ 
+     if (result != RelopEvaluationResult::True)
 diff --git a/src/coreclr/jit/scev.h b/src/coreclr/jit/scev.h
 index 187fba9a0aa..9734655425a 100644
 --- a/src/coreclr/jit/scev.h
@@ -122,3 +212,188 @@ index 187fba9a0aa..9734655425a 100644
  
      GenTree*     Materialize(Scev* scev);
      ValueNumPair MaterializeVN(Scev* scev);
+diff --git a/src/tests/JIT/Regression/JitBlue/RacyLoopTripCount/RacyLoopTripCount.cs b/src/tests/JIT/Regression/JitBlue/RacyLoopTripCount/RacyLoopTripCount.cs
+new file mode 100644
+index 00000000000..f7b2f9a853c
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/RacyLoopTripCount/RacyLoopTripCount.cs
+@@ -0,0 +1,159 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// Scalar evolution proved what it needs about a loop's bound (here 1 <= n, so that the do-while
++// below runs n times) from dominating compares matched by liberal VN. Two loads of one field share a
++// liberal VN, so a compare on a reload of h.n stood as proof about n, a local holding another load:
++// with n = 0 and the reload at 3, the loop was made to count n - 1 = -1 down to 0 and ran 2^32 times
++// instead of once. The loop does not touch an array; the count is the only thing checked.
++//
++// The method starts with more than 64 CSE candidates so that CSE does not merge the two loads (it
++// would make them one load, which is correct).
++
++namespace RacyLoopTripCount;
++
++using System;
++using System.Runtime.CompilerServices;
++using System.Threading;
++using Xunit;
++
++public sealed class Holder
++{
++    public int N;
++}
++
++public class RacyLoopTripCount
++{
++    private static volatile bool s_stop;
++    private static int s_sink;
++
++    // Runs max(n, 1) times, n being 0 or 3.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static long CountIterations(Holder h, int p, int q)
++    {
++        int s = 0, t = 0;
++        s += (p ^ 3) * (q + 5); t += (p ^ 3) * (q + 5);
++        s += (p ^ 10) * (q + 18); t += (p ^ 10) * (q + 18);
++        s += (p ^ 17) * (q + 31); t += (p ^ 17) * (q + 31);
++        s += (p ^ 24) * (q + 44); t += (p ^ 24) * (q + 44);
++        s += (p ^ 31) * (q + 57); t += (p ^ 31) * (q + 57);
++        s += (p ^ 38) * (q + 70); t += (p ^ 38) * (q + 70);
++        s += (p ^ 45) * (q + 83); t += (p ^ 45) * (q + 83);
++        s += (p ^ 52) * (q + 96); t += (p ^ 52) * (q + 96);
++        s += (p ^ 59) * (q + 109); t += (p ^ 59) * (q + 109);
++        s += (p ^ 66) * (q + 122); t += (p ^ 66) * (q + 122);
++        s += (p ^ 73) * (q + 135); t += (p ^ 73) * (q + 135);
++        s += (p ^ 80) * (q + 148); t += (p ^ 80) * (q + 148);
++        s += (p ^ 87) * (q + 161); t += (p ^ 87) * (q + 161);
++        s += (p ^ 94) * (q + 174); t += (p ^ 94) * (q + 174);
++        s += (p ^ 101) * (q + 187); t += (p ^ 101) * (q + 187);
++        s += (p ^ 108) * (q + 200); t += (p ^ 108) * (q + 200);
++        s += (p ^ 115) * (q + 213); t += (p ^ 115) * (q + 213);
++        s += (p ^ 122) * (q + 226); t += (p ^ 122) * (q + 226);
++        s += (p ^ 129) * (q + 239); t += (p ^ 129) * (q + 239);
++        s += (p ^ 136) * (q + 252); t += (p ^ 136) * (q + 252);
++        s += (p ^ 143) * (q + 265); t += (p ^ 143) * (q + 265);
++        s += (p ^ 150) * (q + 278); t += (p ^ 150) * (q + 278);
++        s += (p ^ 157) * (q + 291); t += (p ^ 157) * (q + 291);
++        s += (p ^ 164) * (q + 304); t += (p ^ 164) * (q + 304);
++        s += (p ^ 171) * (q + 317); t += (p ^ 171) * (q + 317);
++        s += (p ^ 178) * (q + 330); t += (p ^ 178) * (q + 330);
++        s += (p ^ 185) * (q + 343); t += (p ^ 185) * (q + 343);
++        s += (p ^ 192) * (q + 356); t += (p ^ 192) * (q + 356);
++        s += (p ^ 199) * (q + 369); t += (p ^ 199) * (q + 369);
++        s += (p ^ 206) * (q + 382); t += (p ^ 206) * (q + 382);
++        s += (p ^ 213) * (q + 395); t += (p ^ 213) * (q + 395);
++        s += (p ^ 220) * (q + 408); t += (p ^ 220) * (q + 408);
++        s += (p ^ 227) * (q + 421); t += (p ^ 227) * (q + 421);
++        s += (p ^ 234) * (q + 434); t += (p ^ 234) * (q + 434);
++        s += (p ^ 241) * (q + 447); t += (p ^ 241) * (q + 447);
++        s += (p ^ 248) * (q + 460); t += (p ^ 248) * (q + 460);
++        s += (p ^ 255) * (q + 473); t += (p ^ 255) * (q + 473);
++        s += (p ^ 262) * (q + 486); t += (p ^ 262) * (q + 486);
++        s += (p ^ 269) * (q + 499); t += (p ^ 269) * (q + 499);
++        s += (p ^ 276) * (q + 512); t += (p ^ 276) * (q + 512);
++        s += (p ^ 283) * (q + 525); t += (p ^ 283) * (q + 525);
++        s += (p ^ 290) * (q + 538); t += (p ^ 290) * (q + 538);
++        s += (p ^ 297) * (q + 551); t += (p ^ 297) * (q + 551);
++        s += (p ^ 304) * (q + 564); t += (p ^ 304) * (q + 564);
++        s += (p ^ 311) * (q + 577); t += (p ^ 311) * (q + 577);
++        s += (p ^ 318) * (q + 590); t += (p ^ 318) * (q + 590);
++        s += (p ^ 325) * (q + 603); t += (p ^ 325) * (q + 603);
++        s += (p ^ 332) * (q + 616); t += (p ^ 332) * (q + 616);
++        s += (p ^ 339) * (q + 629); t += (p ^ 339) * (q + 629);
++        s += (p ^ 346) * (q + 642); t += (p ^ 346) * (q + 642);
++        s += (p ^ 353) * (q + 655); t += (p ^ 353) * (q + 655);
++        s += (p ^ 360) * (q + 668); t += (p ^ 360) * (q + 668);
++        s += (p ^ 367) * (q + 681); t += (p ^ 367) * (q + 681);
++        s += (p ^ 374) * (q + 694); t += (p ^ 374) * (q + 694);
++        s += (p ^ 381) * (q + 707); t += (p ^ 381) * (q + 707);
++        s += (p ^ 388) * (q + 720); t += (p ^ 388) * (q + 720);
++        s += (p ^ 395) * (q + 733); t += (p ^ 395) * (q + 733);
++        s += (p ^ 402) * (q + 746); t += (p ^ 402) * (q + 746);
++        s += (p ^ 409) * (q + 759); t += (p ^ 409) * (q + 759);
++        s += (p ^ 416) * (q + 772); t += (p ^ 416) * (q + 772);
++        s += (p ^ 423) * (q + 785); t += (p ^ 423) * (q + 785);
++        s += (p ^ 430) * (q + 798); t += (p ^ 430) * (q + 798);
++        s += (p ^ 437) * (q + 811); t += (p ^ 437) * (q + 811);
++        s += (p ^ 444) * (q + 824); t += (p ^ 444) * (q + 824);
++        s += (p ^ 451) * (q + 837); t += (p ^ 451) * (q + 837);
++        s += (p ^ 458) * (q + 850); t += (p ^ 458) * (q + 850);
++        s += (p ^ 465) * (q + 863); t += (p ^ 465) * (q + 863);
++        s += (p ^ 472) * (q + 876); t += (p ^ 472) * (q + 876);
++        s += (p ^ 479) * (q + 889); t += (p ^ 479) * (q + 889);
++        s += (p ^ 486) * (q + 902); t += (p ^ 486) * (q + 902);
++        s_sink = s + t;
++
++        int n = h.N;
++        s_sink = n;
++        long count = 0;
++        if (h.N >= 2)
++        {
++            int i = 0;
++            do
++            {
++                count++;
++                i++;
++            } while (i < n);
++        }
++        return count;
++    }
++
++    [Fact]
++    public static int TestEntryPoint()
++    {
++        if (Environment.ProcessorCount < 2)
++        {
++            return 100;
++        }
++
++        var h = new Holder();
++        var writer = new Thread(() =>
++        {
++            while (!s_stop)
++            {
++                Volatile.Write(ref h.N, 0);
++                Volatile.Write(ref h.N, 3);
++            }
++        });
++        writer.Start();
++
++        long max = 0;
++        var watch = System.Diagnostics.Stopwatch.StartNew();
++        while ((watch.ElapsedMilliseconds < 2000) && (max <= 3))
++        {
++            max = Math.Max(max, CountIterations(h, 3, 5));
++        }
++
++        s_stop = true;
++        writer.Join();
++
++        if (max > 3)
++        {
++            Console.WriteLine($"a do-while ran {max} times instead of at most 3");
++            return 101;
++        }
++
++        return 100;
++    }
++}
+\ No newline at end of file
+diff --git a/src/tests/JIT/Regression/JitBlue/RacyLoopTripCount/RacyLoopTripCount.csproj b/src/tests/JIT/Regression/JitBlue/RacyLoopTripCount/RacyLoopTripCount.csproj
+new file mode 100644
+index 00000000000..0f35c3ab58b
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/RacyLoopTripCount/RacyLoopTripCount.csproj
+@@ -0,0 +1,13 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <Optimize>True</Optimize>
++    <!-- Needed for CLRTestEnvironmentVariable -->
++    <RequiresProcessIsolation>true</RequiresProcessIsolation>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="$(MSBuildProjectName).cs" />
++
++    <!-- Optimize the racing methods on their first call -->
++    <CLRTestEnvironmentVariable Include="DOTNET_TieredCompilation" Value="0" />
++  </ItemGroup>
++</Project>

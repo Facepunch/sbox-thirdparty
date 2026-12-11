@@ -39,17 +39,34 @@ substituted each argument's liberal VN into the relop and related it to
 facts about whatever other load shares that VN. optJumpThreadPhi does not
 substitute an argument whose two VNs differ when it works with liberal
 VNs; that predecessor is left ambiguous.
+
+Value numbering takes an edge as unreachable when the liberal VN of the
+branch condition is a constant, relying on RBO to fold the branch, and
+gives the phis after it the VNs of their other inputs under both kinds.
+With RBO folding a relop that reads a racy local only through its
+conservative VN,
+
+    int a = h.n, b = h.n;       // not merged by CSE
+    int idx = x;
+    if (a != b) idx = 8;        // liberal VN: 0
+
+kept the branch while idx got x's VN, so a check on x stood for a check
+on idx. Stock 11.0.1 has the same mismatch, and drops the branch. The
+reachability check (IsReachableThroughPred) now uses the VN kind RBO
+uses for the condition. RacyStackArray, added with the CSE change, has
+this shape.
 ---
  src/coreclr/jit/compiler.h                    |   2 +-
  src/coreclr/jit/redundantbranchopts.cpp       |  98 +++++++++-----
+ src/coreclr/jit/valuenum.cpp                  |   9 +-
  .../JitBlue/RacyRelopRbo/RacyRelopRbo.cs      | 122 ++++++++++++++++++
  .../JitBlue/RacyRelopRbo/RacyRelopRbo.csproj  |  13 ++
- 4 files changed, 199 insertions(+), 36 deletions(-)
+ 5 files changed, 206 insertions(+), 38 deletions(-)
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.cs
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.csproj
 
 diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
-index 7c19f22f1ad..1531de8df52 100644
+index 8c4f7ab8727..543bbca7f38 100644
 --- a/src/coreclr/jit/compiler.h
 +++ b/src/coreclr/jit/compiler.h
 @@ -8428,7 +8428,7 @@ public:
@@ -274,6 +291,26 @@ index d0bf255aa5d..0087640736a 100644
  
              if (!vnStore->VNExcIsSubset(prevTreeExcVN, treeExcVN))
              {
+diff --git a/src/coreclr/jit/valuenum.cpp b/src/coreclr/jit/valuenum.cpp
+index dc4342d8f81..636108e1dce 100644
+--- a/src/coreclr/jit/valuenum.cpp
++++ b/src/coreclr/jit/valuenum.cpp
+@@ -11981,8 +11981,13 @@ public:
+         GenTree* cond = lastTree->gtGetOp1();
+         // TODO-Cleanup: Using liberal VNs here is a bit questionable as it
+         // adds a cross-phase dependency on RBO to definitely fold this branch
+-        // away.
+-        ValueNum normalVN = m_compiler->vnStore->VNNormalValue(cond->GetVN(VNK_Liberal));
++        // away. So use the kind RBO folds with: a condition that reads a local
++        // holding a racy load (a = h.n; b = h.n; if (a != b)) is constant only
++        // through its liberal VN, RBO keeps it, and taking the edge as
++        // unreachable would give the locals it defines (phis included) VNs
++        // under both kinds that the code does not compute.
++        const ValueNumKind vnk      = m_compiler->optReadsLoadedLocal(cond) ? VNK_Conservative : VNK_Liberal;
++        ValueNum           normalVN = m_compiler->vnStore->VNNormalValue(cond->GetVN(vnk));
+         if (!m_compiler->vnStore->IsVNConstant(normalVN))
+         {
+             return true;
 diff --git a/src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.cs b/src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.cs
 new file mode 100644
 index 00000000000..5e1a76fda19

@@ -124,6 +124,40 @@ not do:
 The comparison also includes the exception sets, so a COMMA that checks a
 racy local counts as reading it.
 
+An array the JIT allocates on the stack still forwards a store to its
+loads, as no other thread can write it. But the load's conservative VN
+was set to the forwarded liberal one, and the heap maps hold only the
+liberal VN of what was stored. So after
+
+    int[] na = new int[2];      // stack allocated
+    na[0] = h.n;                // two loads of a field another
+    na[1] = h.n;                // thread writes: one liberal VN
+
+na[0] and na[1] were one value under both kinds, reading no racy local,
+and a check on one stood for a check on the other: a bounds check on
+na[0] let arr[na[1]] go unchecked, and a type test on box[0] decided the
+covariance check of a Span over box[1]. Stock 11.0.1 does this once CSE
+does not merge the two loads (after 64 other candidates, say). A store
+to an element of such an array now records the conservative VN of the
+value it stored, keyed by the element's VNF_MapStore, when it stores a
+whole element through an address that is the same under both kinds (so
+the index is not a racy load either). A load takes its conservative VN
+from the store its liberal selection reaches by the same rules (the same
+index, or past stores to other constant indices), and is opaque
+otherwise, as heap loads are. Two stores with one VNF_MapStore and
+different conservative values leave it unknown.
+
+Two more places took a match of liberal VNs as leave to keep or compare
+conservative ones. Morph's reassociation of (op1 op (ad1 op ad2)) into
+((op1 op ad1) op ad2) kept the VNs of the reused node when op1 and ad2
+had the same liberal VN; when they are two loads of one location, the
+node computing op1 op ad1 kept the conservative VN of ad1 op ad2, the
+identity of another load. It now keeps them only when both kinds match.
+And CSE checked that its defs cover the exceptions of its uses with the
+liberal exception sets, also for candidates keyed on conservative VNs,
+where the liberal sets of the checks of two loads are the same. It now
+uses the exception sets of the kind the candidate is keyed on.
+
 Cost, PMI over every framework assembly and the sbox engine assemblies
 (217k methods), against stock 11.0.1 for this commit together with the
 RBO and strength reduction ones: 7,830 methods' code changes, the total
@@ -147,37 +181,52 @@ stored. RacyCovariantStoreCse switches a field between an object[]
 holding a non-string and a string[] and checks, through a method that is
 not inlined, that no string[] slot and no string ends up holding the
 non-string. RacyStoreForwarding has the two shapes shown above for store
-forwarding.
+forwarding, and the second one through a struct and a ValueTuple field
+written whole. RacyStackArray has the two stack array shapes.
 ---
- src/coreclr/jit/compiler.h                    |   2 +
- src/coreclr/jit/gentree.cpp                   |  32 ++-
+ src/coreclr/jit/compiler.h                    |   4 +-
+ src/coreclr/jit/gentree.cpp                   |  32 +-
  src/coreclr/jit/gentree.h                     |   5 +-
- src/coreclr/jit/optcse.cpp                    | 212 ++++++++++++++---
+ src/coreclr/jit/morph.cpp                     |   7 +-
+ src/coreclr/jit/optcse.cpp                    | 219 +++++++--
  src/coreclr/jit/optcse.h                      |   7 +
- src/coreclr/jit/valuenum.cpp                  | 143 ++++++++---
- src/coreclr/jit/valuenum.h                    |  11 +-
- .../RacyArrayLengthCse/RacyArrayLengthCse.cs  | 194 +++++++++++++++
+ src/coreclr/jit/valuenum.cpp                  | 273 ++++++++++--
+ src/coreclr/jit/valuenum.h                    |  21 +-
+ .../RacyArrayLengthCse/RacyArrayLengthCse.cs  | 194 ++++++++
  .../RacyArrayLengthCse.csproj                 |  13 +
- .../RacyCovariantStoreCse.cs                  | 163 +++++++++++++
+ .../RacyCovariantStoreCse.cs                  | 163 +++++++
  .../RacyCovariantStoreCse.csproj              |  13 +
- .../RacySpanAddressCse/RacySpanAddressCse.cs  | 224 ++++++++++++++++++
+ .../RacySpanAddressCse/RacySpanAddressCse.cs  | 224 ++++++++++
  .../RacySpanAddressCse.csproj                 |  13 +
- .../RacyStoreForwarding.cs                    | 163 +++++++++++++
+ .../JitBlue/RacyStackArray/RacyStackArray.cs  | 414 ++++++++++++++++++
+ .../RacyStackArray/RacyStackArray.csproj      |  13 +
+ .../RacyStoreForwarding.cs                    | 232 ++++++++++
  .../RacyStoreForwarding.csproj                |  13 +
- 15 files changed, 1130 insertions(+), 78 deletions(-)
+ 18 files changed, 1766 insertions(+), 94 deletions(-)
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.cs
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.csproj
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyCovariantStoreCse/RacyCovariantStoreCse.cs
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyCovariantStoreCse/RacyCovariantStoreCse.csproj
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacySpanAddressCse/RacySpanAddressCse.cs
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacySpanAddressCse/RacySpanAddressCse.csproj
+ create mode 100644 src/tests/JIT/Regression/JitBlue/RacyStackArray/RacyStackArray.cs
+ create mode 100644 src/tests/JIT/Regression/JitBlue/RacyStackArray/RacyStackArray.csproj
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.cs
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.csproj
 
 diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
-index 5aed1e46e8b..7c19f22f1ad 100644
+index 5aed1e46e8b..8c4f7ab8727 100644
 --- a/src/coreclr/jit/compiler.h
 +++ b/src/coreclr/jit/compiler.h
+@@ -6514,7 +6514,7 @@ public:
+ 
+     void fgValueNumberArrayElemLoad(GenTree* loadTree, VNFuncApp* addrFunc);
+ 
+-    void fgValueNumberArrayElemStore(GenTree* storeNode, VNFuncApp* addrFunc, ValueSize storeSize, ValueNum value);
++    void fgValueNumberArrayElemStore(GenTree* storeNode, VNFuncApp* addrFunc, ValueSize storeSize, ValueNumPair valueVNP);
+ 
+     void fgValueNumberFieldLoad(GenTree* loadTree, GenTree* baseAddr, FieldSeq* fieldSeq, ssize_t offset);
+ 
 @@ -8039,6 +8039,8 @@ protected:
  
      bool optIsCSEcandidate(GenTree* tree, bool isReturn = false);
@@ -313,8 +362,28 @@ index 33402bcab27..8bdccfcbbff 100644
  };
  
  // GenTreeArrCommon -- A parent class for GenTreeArrLen, GenTreeMDArr
+diff --git a/src/coreclr/jit/morph.cpp b/src/coreclr/jit/morph.cpp
+index 2f0420134f5..eb5a6804423 100644
+--- a/src/coreclr/jit/morph.cpp
++++ b/src/coreclr/jit/morph.cpp
+@@ -2889,10 +2889,13 @@ void Compiler::fgMoveOpsLeft(GenTree* tree)
+         {
+             // We can only keep the old value number on new_op1 if both op1 and ad2
+             // have the same non-NoVN value numbers. Since op is commutative, comparing
+-            // only ad2 and op1 is enough.
++            // only ad2 and op1 is enough. Both kinds must match: two loads of one
++            // location share a liberal VN, and keeping the conservative VN of
++            // (ad1 op ad2) on (op1 op ad1) would give it the identity of another load.
+             if ((op1->gtVNPair.GetLiberal() == ValueNumStore::NoVN) ||
+                 (ad2->gtVNPair.GetLiberal() == ValueNumStore::NoVN) ||
+-                (ad2->gtVNPair.GetLiberal() != op1->gtVNPair.GetLiberal()))
++                (ad2->gtVNPair.GetLiberal() != op1->gtVNPair.GetLiberal()) ||
++                (ad2->gtVNPair.GetConservative() != op1->gtVNPair.GetConservative()))
+             {
+                 new_op1->gtVNPair.SetBoth(vnStore->VNForExpr(nullptr, new_op1->TypeGet()));
+             }
 diff --git a/src/coreclr/jit/optcse.cpp b/src/coreclr/jit/optcse.cpp
-index 8250d119a4e..ef74ebc9ede 100644
+index 8250d119a4e..01a8aeaea51 100644
 --- a/src/coreclr/jit/optcse.cpp
 +++ b/src/coreclr/jit/optcse.cpp
 @@ -482,6 +482,7 @@ void Compiler::optValnumCSE_Init()
@@ -620,7 +689,22 @@ index 8250d119a4e..ef74ebc9ede 100644
              }
              else
              {
-@@ -4902,8 +5051,11 @@ void CSE_HeuristicCommon::PerformCSE(CSE_Candidate* successfulCandidate)
+@@ -1519,9 +1668,12 @@ void Compiler::optValnumCSE_Availability()
+                         continue;
+                     }
+ 
+-                    // Record the exception set for tree's liberal value number
++                    // Record the exception set for tree's value number of the kind the candidate is
++                    // keyed on: for trees over locals holding racy loads (see optReadsLoadedLocal),
++                    // the liberal exception sets of two loads' checks are the same.
+                     //
+-                    ValueNum theLiberalExcSet = vnStore->VNExceptionSet(tree->gtVNPair.GetLiberal());
++                    ValueNum theLiberalExcSet = vnStore->VNExceptionSet(
++                        tree->GetVN(desc->csdIsConservativeKey ? VNK_Conservative : VNK_Liberal));
+ 
+                     // Is this a CSE use or a def?
+ 
+@@ -4902,8 +5054,11 @@ void CSE_HeuristicCommon::PerformCSE(CSE_Candidate* successfulCandidate)
          // Ignore this node if the gtCSEnum value has been cleared
          if (IS_CSE_INDEX(lst->tslTree->gtCSEnum))
          {
@@ -653,7 +737,7 @@ index 4dd088afb78..61f8dfebfcb 100644
      bool csdLiveAcrossCall;
  
 diff --git a/src/coreclr/jit/valuenum.cpp b/src/coreclr/jit/valuenum.cpp
-index 6bc1336ee93..d51c9b47e33 100644
+index 6bc1336ee93..dc4342d8f81 100644
 --- a/src/coreclr/jit/valuenum.cpp
 +++ b/src/coreclr/jit/valuenum.cpp
 @@ -3269,17 +3269,21 @@ ValueNum ValueNumStore::VNForMapPhysicalStore(ValueNum map, unsigned offset, uns
@@ -828,7 +912,90 @@ index 6bc1336ee93..d51c9b47e33 100644
      JITDUMP("  GcHeap[elemTypeEq][array][index: " FMT_VN "] is " FMT_VN "\n", inxVN, wholeElem);
  
      ValueSize elemSize = (elemType == TYP_STRUCT) ? ValueSize(info.compCompHnd->getClassSize(elemTypeEq))
-@@ -6956,7 +6980,14 @@ void Compiler::fgValueNumberFieldLoad(GenTree* loadTree, GenTree* baseAddr, Fiel
+@@ -6834,18 +6858,32 @@ void Compiler::fgValueNumberArrayElemLoad(GenTree* loadTree, VNFuncApp* addrFunc
+ 
+     loadTree->gtVNPair.SetLiberal(loadValueVN);
+ 
+-    // If this is a local array, there are no asyncronous modifications, so we can set the
+-    // conservative VN to the liberal VN.
+-    //
+-    VNFuncApp arrFn;
+-    if (vnStore->IsVNNewLocalArr(arrVN, &arrFn))
++    // No other thread writes an array allocated on the stack, but the liberal VN forwarded from
++    // its store is the liberal VN of the stored value: for a racy load stored there (na[0] = h.n;
++    // na[1] = h.n), that is the VN of every load of h.n, and as the conservative VN it would make
++    // na[0] and na[1] one value. The conservative VN is the stored value's own (recorded by
++    // fgValueNumberArrayElemStore), when the address is the same under both kinds of VN (so the
++    // index is not a racy load either); otherwise the load is opaque, as heap loads are.
++    ValueNum loadConsVN = ValueNumStore::NoVN;
++    if (forwardStores)
+     {
+-        loadTree->gtVNPair.SetConservative(loadValueVN);
++        ValueNumPair addrVNP = vnStore->VNPNormalPair(loadTree->AsIndir()->Addr()->gtVNPair);
++        if (addrVNP.BothEqual())
++        {
++            ValueNum consElem = vnStore->GetLocalArrStoreConservativeValue(hAtArrTypeAtArr, inxVN);
++            if (consElem != ValueNumStore::NoVN)
++            {
++                loadConsVN = vnStore->VNForLoad(VNK_Conservative, consElem, elemSize, loadType, offset, loadSize);
++            }
++        }
+     }
+-    else
++
++    if (loadConsVN == ValueNumStore::NoVN)
+     {
+-        loadTree->gtVNPair.SetConservative(vnStore->VNForExpr(compCurBB, loadType));
++        loadConsVN = vnStore->VNForExpr(compCurBB, loadType);
+     }
++
++    loadTree->gtVNPair.SetConservative(loadConsVN);
+ }
+ 
+ //------------------------------------------------------------------------
+@@ -6856,12 +6894,17 @@ void Compiler::fgValueNumberArrayElemLoad(GenTree* loadTree, VNFuncApp* addrFunc
+ //    storeNode - The store node
+ //    addrFunc  - The "VNF_PtrToArrElem" function representing the address
+ //    storeSize - The number of bytes being stored
+-//    value     - (VN of) the value being stored
++//    valueVNP  - (VNs of) the value being stored
+ //
+-void Compiler::fgValueNumberArrayElemStore(GenTree* storeNode, VNFuncApp* addrFunc, ValueSize storeSize, ValueNum value)
++void Compiler::fgValueNumberArrayElemStore(GenTree*     storeNode,
++                                           VNFuncApp*   addrFunc,
++                                           ValueSize    storeSize,
++                                           ValueNumPair valueVNP)
+ {
+     assert(addrFunc->FuncIs(VNF_PtrToArrElem));
+ 
++    ValueNum value = valueVNP.GetLiberal();
++
+     CORINFO_CLASS_HANDLE elemTypeEq = CORINFO_CLASS_HANDLE(vnStore->ConstantValue<ssize_t>(addrFunc->GetArg(0)));
+     ValueNum             arrVN      = addrFunc->GetArg(1);
+     ValueNum             inxVN      = addrFunc->GetArg(2);
+@@ -6903,6 +6946,21 @@ void Compiler::fgValueNumberArrayElemStore(GenTree* storeNode, VNFuncApp* addrFu
+         JITDUMP("  GcHeap[elemTypeEq][array][index: " FMT_VN "] = " FMT_VN ":\n", inxVN, newWholeElem);
+         ValueNum newValAtArr = vnStore->VNForMapStore(hAtArrTypeAtArr, inxVN, newWholeElem);
+ 
++        // For an array allocated on the stack, record the conservative VN of what was stored (see
++        // fgValueNumberArrayElemLoad): known for a store of a whole element to an address that is the
++        // same under both kinds of VN.
++        VNFuncApp localArrFn;
++        if (vnStore->IsVNNewLocalArr(arrVN, &localArrFn))
++        {
++            ValueNum     consElem = ValueNumStore::NoVN;
++            ValueNumPair addrVNP  = vnStore->VNPNormalPair(storeNode->AsIndir()->Addr()->gtVNPair);
++            if (addrVNP.BothEqual() && vnStore->LoadStoreIsEntire(elemSize, offset, storeSize))
++            {
++                consElem = valueVNP.GetConservative();
++            }
++            vnStore->SetLocalArrStoreConservativeValue(newValAtArr, consElem);
++        }
++
+         JITDUMP("  GcHeap[elemTypeEq][array: " FMT_VN "] = " FMT_VN ":\n", arrVN, newValAtArr);
+         ValueNum newValAtArrType = vnStore->VNForMapStore(hAtArrType, arrVN, newValAtArr);
+ 
+@@ -6956,7 +7014,14 @@ void Compiler::fgValueNumberFieldLoad(GenTree* loadTree, GenTree* baseAddr, Fiel
          fieldValueSelectorVN = fieldSelectorVN;
      }
  
@@ -844,7 +1011,97 @@ index 6bc1336ee93..d51c9b47e33 100644
  
      // Finally, account for the struct fields and type mismatches.
      var_types loadType = loadTree->TypeGet();
-@@ -13332,6 +13363,13 @@ bool Compiler::fgValueNumberConstLoad(GenTreeIndir* tree)
+@@ -7879,6 +7944,80 @@ bool ValueNumStore::IsVNNewLocalArr(ValueNum vn, VNFuncApp* funcApp)
+     return result;
+ }
+ 
++//------------------------------------------------------------------------
++// SetLocalArrStoreConservativeValue: Record the conservative VN of the value a store put in an
++//    element of an array allocated on the stack.
++//
++// Arguments:
++//    mapStore          - The VNF_MapStore of the element made by the store
++//    conservativeValue - The conservative VN of the stored element, or NoVN if it is not known
++//
++// Notes:
++//    The same VNF_MapStore can come from two stores of values with the same liberal VN and
++//    different conservative VNs (e.g. two loads of one field, in two branches); it then has no
++//    known conservative value.
++//
++void ValueNumStore::SetLocalArrStoreConservativeValue(ValueNum mapStore, ValueNum conservativeValue)
++{
++    if (m_localArrStoreConservativeValues == nullptr)
++    {
++        m_localArrStoreConservativeValues = new (m_alloc) ValueNumToValueNumMap(m_alloc);
++    }
++
++    ValueNum previous;
++    if (m_localArrStoreConservativeValues->Lookup(mapStore, &previous) && (previous != conservativeValue))
++    {
++        conservativeValue = NoVN;
++    }
++
++    m_localArrStoreConservativeValues->Set(mapStore, conservativeValue, ValueNumToValueNumMap::Overwrite);
++}
++
++//------------------------------------------------------------------------
++// GetLocalArrStoreConservativeValue: Find the conservative VN of an element of an array allocated
++//    on the stack.
++//
++// Arguments:
++//    map   - The (liberal) map of the array's elements
++//    index - The element's index
++//
++// Return Value:
++//    The conservative VN recorded for the store the selection of "index" from "map" reaches, as
++//    select(store(m, i, v), i) == v and select(store(m, i, v), j) == select(m, j) for distinct
++//    constants i and j; NoVN if there is none.
++//
++ValueNum ValueNumStore::GetLocalArrStoreConservativeValue(ValueNum map, ValueNum index)
++{
++    if (m_localArrStoreConservativeValues == nullptr)
++    {
++        return NoVN;
++    }
++
++    for (unsigned budget = 64; budget > 0; budget--)
++    {
++        VNFuncApp funcApp;
++        if (!GetVNFunc(map, &funcApp) || !funcApp.FuncIs(VNF_MapStore))
++        {
++            return NoVN;
++        }
++
++        if (funcApp.GetArg(1) == index)
++        {
++            ValueNum value;
++            return m_localArrStoreConservativeValues->Lookup(map, &value) ? value : NoVN;
++        }
++
++        if (!IsVNConstant(index) || !IsVNConstant(funcApp.GetArg(1)))
++        {
++            return NoVN;
++        }
++
++        map = funcApp.GetArg(0);
++    }
++
++    return NoVN;
++}
++
+ // TODO-MDArray: support array dimension length of a specific dimension for JitNewMdArr, with a GetNewMDArrSize()
+ // function.
+ bool ValueNumStore::TryGetNewArrSize(ValueNum vn, int* size)
+@@ -12989,7 +13128,7 @@ void Compiler::fgValueNumberStore(GenTree* store)
+             }
+             else if (addrIsVNFunc && (funcApp.FuncIs(VNF_PtrToArrElem)))
+             {
+-                fgValueNumberArrayElemStore(store, &funcApp, storeSize, valueVNPair.GetLiberal());
++                fgValueNumberArrayElemStore(store, &funcApp, storeSize, valueVNPair);
+             }
+             else if (addr->IsFieldAddr(this, &baseAddr, &fldSeq, &offset))
+             {
+@@ -13332,6 +13471,13 @@ bool Compiler::fgValueNumberConstLoad(GenTreeIndir* tree)
          return false;
      }
  
@@ -858,7 +1115,7 @@ index 6bc1336ee93..d51c9b47e33 100644
      ValueNum  addrVN = tree->gtGetOp1()->gtVNPair.GetLiberal();
      VNFuncApp funcApp;
      if (!vnStore->GetVNFunc(addrVN, &funcApp))
-@@ -13715,19 +13753,37 @@ void Compiler::fgValueNumberTree(GenTree* tree)
+@@ -13715,19 +13861,37 @@ void Compiler::fgValueNumberTree(GenTree* tree)
                      vnStore->VNPUnpackExc(tree->AsOp()->gtOp2->gtVNPair, &op2vnp, &op2Xvnp);
                      ValueNumPair excSetPair = vnStore->VNPExcSetUnion(op1Xvnp, op2Xvnp);
  
@@ -901,7 +1158,7 @@ index 6bc1336ee93..d51c9b47e33 100644
                      }
                      else
                      {
-@@ -14135,11 +14191,19 @@ void Compiler::fgValueNumberIntrinsic(GenTree* tree)
+@@ -14135,11 +14299,19 @@ void Compiler::fgValueNumberIntrinsic(GenTree* tree)
  // Arguments:
  //    arrAddr - The GT_ARR_ADDR tree to number
  //
@@ -922,7 +1179,7 @@ index 6bc1336ee93..d51c9b47e33 100644
  
      if (arr == nullptr)
      {
-@@ -14160,8 +14224,27 @@ void Compiler::fgValueNumberArrIndexAddr(GenTreeArrAddr* arrAddr)
+@@ -14160,8 +14332,27 @@ void Compiler::fgValueNumberArrIndexAddr(GenTreeArrAddr* arrAddr)
      inxVN             = vnStore->VNNormalValue(inxVN);
      ValueNum offsetVN = vnStore->VNForIntPtrCon(0);
  
@@ -953,10 +1210,21 @@ index 6bc1336ee93..d51c9b47e33 100644
  }
  
 diff --git a/src/coreclr/jit/valuenum.h b/src/coreclr/jit/valuenum.h
-index f49d2d263bd..c4a6a8996fc 100644
+index f49d2d263bd..46bd718360b 100644
 --- a/src/coreclr/jit/valuenum.h
 +++ b/src/coreclr/jit/valuenum.h
-@@ -931,11 +931,11 @@ public:
+@@ -361,6 +361,10 @@ private:
+     // For allocations.  (Other things?)
+     CompAllocator m_alloc;
+ 
++    // See SetLocalArrStoreConservativeValue.
++    typedef JitHashTable<ValueNum, JitSmallPrimitiveKeyFuncs<ValueNum>, ValueNum> ValueNumToValueNumMap;
++    ValueNumToValueNumMap* m_localArrStoreConservativeValues = nullptr;
++
+     // TODO-Cleanup: should transform "attribs" into a struct with bit fields.  That would be simpler...
+ 
+     enum VNFOpAttrib
+@@ -931,11 +935,11 @@ public:
  
      ValueNum VNForCast(VNFunc func, ValueNum castToVN, ValueNum objVN);
  
@@ -970,7 +1238,7 @@ index f49d2d263bd..c4a6a8996fc 100644
  
      // A method that does the work for VNForMapSelect and may call itself recursively.
      ValueNum VNForMapSelectWork(ValueNumKind            vnk,
-@@ -944,7 +944,8 @@ public:
+@@ -944,7 +948,8 @@ public:
                                  ValueNum                index,
                                  int*                    pBudget,
                                  bool*                   pUsedRecursiveVN,
@@ -980,7 +1248,7 @@ index f49d2d263bd..c4a6a8996fc 100644
  
      // A specialized version of VNForFunc that is used for VNF_MapStore and provides some logging when verbose is set
      ValueNum VNForMapStore(ValueNum map, ValueNum index, ValueNum value);
-@@ -1117,9 +1118,9 @@ public:
+@@ -1117,9 +1122,9 @@ public:
  
      FieldSeq* FieldSeqVNToFieldSeq(ValueNum vn);
  
@@ -992,6 +1260,19 @@ index f49d2d263bd..c4a6a8996fc 100644
  
      // Queries on value numbers.
      // All queries taking value numbers require that those value numbers are valid, that is, that
+@@ -1182,6 +1187,12 @@ public:
+     // Check if "vn" is "new [] (type handle, size) [stack allocated]"
+     bool IsVNNewLocalArr(ValueNum vn, VNFuncApp* funcApp);
+ 
++    // The GcHeap maps hold liberal VNs only. For an element of an array allocated on the stack, which no
++    // other thread can write, these record the conservative VN of the value each store put there, keyed
++    // by the store's (element-level) VNF_MapStore. NoVN means unknown.
++    void     SetLocalArrStoreConservativeValue(ValueNum mapStore, ValueNum conservativeValue);
++    ValueNum GetLocalArrStoreConservativeValue(ValueNum map, ValueNum index);
++
+     // Check if "vn" IsVNNewArr and return false if arr size cannot be determined.
+     bool TryGetNewArrSize(ValueNum vn, int* size);
+ 
 diff --git a/src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.cs b/src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.cs
 new file mode 100644
 index 00000000000..146193814be
@@ -1648,12 +1929,452 @@ index 00000000000..0f35c3ab58b
 +    <CLRTestEnvironmentVariable Include="DOTNET_TieredCompilation" Value="0" />
 +  </ItemGroup>
 +</Project>
+diff --git a/src/tests/JIT/Regression/JitBlue/RacyStackArray/RacyStackArray.cs b/src/tests/JIT/Regression/JitBlue/RacyStackArray/RacyStackArray.cs
+new file mode 100644
+index 00000000000..03800939f90
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/RacyStackArray/RacyStackArray.cs
+@@ -0,0 +1,414 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// An array the JIT allocates on the stack forwards a store to its loads. Value numbering used to give
++// such a load the liberal VN of the stored value as its conservative VN as well. So after
++// na[0] = h.n; na[1] = h.n (two loads of a field another thread writes), na[0] and na[1] were one value
++// under both kinds of VN, and a check on one stood in for a check on the other:
++// - a bounds check on na[0] let arr[na[1]] go unchecked;
++// - a type test on box[0] decided the covariance check of a Span over box[1].
++// Value numbering also took a branch on two such loads (if (a != b)) as never taken because its liberal
++// VN is a constant, though nothing removes the branch: a phi after it got the VN of its other input.
++//
++// The methods below start with more than 64 CSE candidates so that CSE does not merge the two loads
++// (it would make them one load, which is correct).
++//
++// Detection only reads: arr is followed by a guard array of sentinels, so an unchecked arr[8] reads a
++// sentinel; a plain object found in a string[] is cleared at once; the phi test checks that the result
++// agrees with a and b. Types are checked in methods that are not inlined.
++
++namespace RacyStackArray;
++
++using System;
++using System.Runtime.CompilerServices;
++using System.Threading;
++using Xunit;
++
++public sealed class Holder
++{
++    public int N;
++    public object[] A;
++}
++
++public class RacyStackArray
++{
++    private const int Sentinel = 0x5A5A5A5A;
++
++    private static volatile bool s_stop;
++    private static volatile string s_failure;
++    private static int s_sink;
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static int CheckOneUseOther(Holder h, int[] arr, int p, int q)
++    {
++        int s = 0, t = 0;
++        s += (p ^ 3) * (q + 5); t += (p ^ 3) * (q + 5);
++        s += (p ^ 10) * (q + 18); t += (p ^ 10) * (q + 18);
++        s += (p ^ 17) * (q + 31); t += (p ^ 17) * (q + 31);
++        s += (p ^ 24) * (q + 44); t += (p ^ 24) * (q + 44);
++        s += (p ^ 31) * (q + 57); t += (p ^ 31) * (q + 57);
++        s += (p ^ 38) * (q + 70); t += (p ^ 38) * (q + 70);
++        s += (p ^ 45) * (q + 83); t += (p ^ 45) * (q + 83);
++        s += (p ^ 52) * (q + 96); t += (p ^ 52) * (q + 96);
++        s += (p ^ 59) * (q + 109); t += (p ^ 59) * (q + 109);
++        s += (p ^ 66) * (q + 122); t += (p ^ 66) * (q + 122);
++        s += (p ^ 73) * (q + 135); t += (p ^ 73) * (q + 135);
++        s += (p ^ 80) * (q + 148); t += (p ^ 80) * (q + 148);
++        s += (p ^ 87) * (q + 161); t += (p ^ 87) * (q + 161);
++        s += (p ^ 94) * (q + 174); t += (p ^ 94) * (q + 174);
++        s += (p ^ 101) * (q + 187); t += (p ^ 101) * (q + 187);
++        s += (p ^ 108) * (q + 200); t += (p ^ 108) * (q + 200);
++        s += (p ^ 115) * (q + 213); t += (p ^ 115) * (q + 213);
++        s += (p ^ 122) * (q + 226); t += (p ^ 122) * (q + 226);
++        s += (p ^ 129) * (q + 239); t += (p ^ 129) * (q + 239);
++        s += (p ^ 136) * (q + 252); t += (p ^ 136) * (q + 252);
++        s += (p ^ 143) * (q + 265); t += (p ^ 143) * (q + 265);
++        s += (p ^ 150) * (q + 278); t += (p ^ 150) * (q + 278);
++        s += (p ^ 157) * (q + 291); t += (p ^ 157) * (q + 291);
++        s += (p ^ 164) * (q + 304); t += (p ^ 164) * (q + 304);
++        s += (p ^ 171) * (q + 317); t += (p ^ 171) * (q + 317);
++        s += (p ^ 178) * (q + 330); t += (p ^ 178) * (q + 330);
++        s += (p ^ 185) * (q + 343); t += (p ^ 185) * (q + 343);
++        s += (p ^ 192) * (q + 356); t += (p ^ 192) * (q + 356);
++        s += (p ^ 199) * (q + 369); t += (p ^ 199) * (q + 369);
++        s += (p ^ 206) * (q + 382); t += (p ^ 206) * (q + 382);
++        s += (p ^ 213) * (q + 395); t += (p ^ 213) * (q + 395);
++        s += (p ^ 220) * (q + 408); t += (p ^ 220) * (q + 408);
++        s += (p ^ 227) * (q + 421); t += (p ^ 227) * (q + 421);
++        s += (p ^ 234) * (q + 434); t += (p ^ 234) * (q + 434);
++        s += (p ^ 241) * (q + 447); t += (p ^ 241) * (q + 447);
++        s += (p ^ 248) * (q + 460); t += (p ^ 248) * (q + 460);
++        s += (p ^ 255) * (q + 473); t += (p ^ 255) * (q + 473);
++        s += (p ^ 262) * (q + 486); t += (p ^ 262) * (q + 486);
++        s += (p ^ 269) * (q + 499); t += (p ^ 269) * (q + 499);
++        s += (p ^ 276) * (q + 512); t += (p ^ 276) * (q + 512);
++        s += (p ^ 283) * (q + 525); t += (p ^ 283) * (q + 525);
++        s += (p ^ 290) * (q + 538); t += (p ^ 290) * (q + 538);
++        s += (p ^ 297) * (q + 551); t += (p ^ 297) * (q + 551);
++        s += (p ^ 304) * (q + 564); t += (p ^ 304) * (q + 564);
++        s += (p ^ 311) * (q + 577); t += (p ^ 311) * (q + 577);
++        s += (p ^ 318) * (q + 590); t += (p ^ 318) * (q + 590);
++        s += (p ^ 325) * (q + 603); t += (p ^ 325) * (q + 603);
++        s += (p ^ 332) * (q + 616); t += (p ^ 332) * (q + 616);
++        s += (p ^ 339) * (q + 629); t += (p ^ 339) * (q + 629);
++        s += (p ^ 346) * (q + 642); t += (p ^ 346) * (q + 642);
++        s += (p ^ 353) * (q + 655); t += (p ^ 353) * (q + 655);
++        s += (p ^ 360) * (q + 668); t += (p ^ 360) * (q + 668);
++        s += (p ^ 367) * (q + 681); t += (p ^ 367) * (q + 681);
++        s += (p ^ 374) * (q + 694); t += (p ^ 374) * (q + 694);
++        s += (p ^ 381) * (q + 707); t += (p ^ 381) * (q + 707);
++        s += (p ^ 388) * (q + 720); t += (p ^ 388) * (q + 720);
++        s += (p ^ 395) * (q + 733); t += (p ^ 395) * (q + 733);
++        s += (p ^ 402) * (q + 746); t += (p ^ 402) * (q + 746);
++        s += (p ^ 409) * (q + 759); t += (p ^ 409) * (q + 759);
++        s += (p ^ 416) * (q + 772); t += (p ^ 416) * (q + 772);
++        s += (p ^ 423) * (q + 785); t += (p ^ 423) * (q + 785);
++        s += (p ^ 430) * (q + 798); t += (p ^ 430) * (q + 798);
++        s += (p ^ 437) * (q + 811); t += (p ^ 437) * (q + 811);
++        s += (p ^ 444) * (q + 824); t += (p ^ 444) * (q + 824);
++        s += (p ^ 451) * (q + 837); t += (p ^ 451) * (q + 837);
++        s += (p ^ 458) * (q + 850); t += (p ^ 458) * (q + 850);
++        s += (p ^ 465) * (q + 863); t += (p ^ 465) * (q + 863);
++        s += (p ^ 472) * (q + 876); t += (p ^ 472) * (q + 876);
++        s += (p ^ 479) * (q + 889); t += (p ^ 479) * (q + 889);
++        s += (p ^ 486) * (q + 902); t += (p ^ 486) * (q + 902);
++        s_sink = s + t;
++
++        int[] na = new int[2];
++        na[0] = h.N;
++        na[1] = h.N;
++        if ((uint)na[0] < (uint)arr.Length)
++            return arr[na[1]];
++        return -1;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void TestOneSpanOther(Holder h, int p, int q)
++    {
++        int s = 0, t = 0;
++        s += (p ^ 3) * (q + 5); t += (p ^ 3) * (q + 5);
++        s += (p ^ 10) * (q + 18); t += (p ^ 10) * (q + 18);
++        s += (p ^ 17) * (q + 31); t += (p ^ 17) * (q + 31);
++        s += (p ^ 24) * (q + 44); t += (p ^ 24) * (q + 44);
++        s += (p ^ 31) * (q + 57); t += (p ^ 31) * (q + 57);
++        s += (p ^ 38) * (q + 70); t += (p ^ 38) * (q + 70);
++        s += (p ^ 45) * (q + 83); t += (p ^ 45) * (q + 83);
++        s += (p ^ 52) * (q + 96); t += (p ^ 52) * (q + 96);
++        s += (p ^ 59) * (q + 109); t += (p ^ 59) * (q + 109);
++        s += (p ^ 66) * (q + 122); t += (p ^ 66) * (q + 122);
++        s += (p ^ 73) * (q + 135); t += (p ^ 73) * (q + 135);
++        s += (p ^ 80) * (q + 148); t += (p ^ 80) * (q + 148);
++        s += (p ^ 87) * (q + 161); t += (p ^ 87) * (q + 161);
++        s += (p ^ 94) * (q + 174); t += (p ^ 94) * (q + 174);
++        s += (p ^ 101) * (q + 187); t += (p ^ 101) * (q + 187);
++        s += (p ^ 108) * (q + 200); t += (p ^ 108) * (q + 200);
++        s += (p ^ 115) * (q + 213); t += (p ^ 115) * (q + 213);
++        s += (p ^ 122) * (q + 226); t += (p ^ 122) * (q + 226);
++        s += (p ^ 129) * (q + 239); t += (p ^ 129) * (q + 239);
++        s += (p ^ 136) * (q + 252); t += (p ^ 136) * (q + 252);
++        s += (p ^ 143) * (q + 265); t += (p ^ 143) * (q + 265);
++        s += (p ^ 150) * (q + 278); t += (p ^ 150) * (q + 278);
++        s += (p ^ 157) * (q + 291); t += (p ^ 157) * (q + 291);
++        s += (p ^ 164) * (q + 304); t += (p ^ 164) * (q + 304);
++        s += (p ^ 171) * (q + 317); t += (p ^ 171) * (q + 317);
++        s += (p ^ 178) * (q + 330); t += (p ^ 178) * (q + 330);
++        s += (p ^ 185) * (q + 343); t += (p ^ 185) * (q + 343);
++        s += (p ^ 192) * (q + 356); t += (p ^ 192) * (q + 356);
++        s += (p ^ 199) * (q + 369); t += (p ^ 199) * (q + 369);
++        s += (p ^ 206) * (q + 382); t += (p ^ 206) * (q + 382);
++        s += (p ^ 213) * (q + 395); t += (p ^ 213) * (q + 395);
++        s += (p ^ 220) * (q + 408); t += (p ^ 220) * (q + 408);
++        s += (p ^ 227) * (q + 421); t += (p ^ 227) * (q + 421);
++        s += (p ^ 234) * (q + 434); t += (p ^ 234) * (q + 434);
++        s += (p ^ 241) * (q + 447); t += (p ^ 241) * (q + 447);
++        s += (p ^ 248) * (q + 460); t += (p ^ 248) * (q + 460);
++        s += (p ^ 255) * (q + 473); t += (p ^ 255) * (q + 473);
++        s += (p ^ 262) * (q + 486); t += (p ^ 262) * (q + 486);
++        s += (p ^ 269) * (q + 499); t += (p ^ 269) * (q + 499);
++        s += (p ^ 276) * (q + 512); t += (p ^ 276) * (q + 512);
++        s += (p ^ 283) * (q + 525); t += (p ^ 283) * (q + 525);
++        s += (p ^ 290) * (q + 538); t += (p ^ 290) * (q + 538);
++        s += (p ^ 297) * (q + 551); t += (p ^ 297) * (q + 551);
++        s += (p ^ 304) * (q + 564); t += (p ^ 304) * (q + 564);
++        s += (p ^ 311) * (q + 577); t += (p ^ 311) * (q + 577);
++        s += (p ^ 318) * (q + 590); t += (p ^ 318) * (q + 590);
++        s += (p ^ 325) * (q + 603); t += (p ^ 325) * (q + 603);
++        s += (p ^ 332) * (q + 616); t += (p ^ 332) * (q + 616);
++        s += (p ^ 339) * (q + 629); t += (p ^ 339) * (q + 629);
++        s += (p ^ 346) * (q + 642); t += (p ^ 346) * (q + 642);
++        s += (p ^ 353) * (q + 655); t += (p ^ 353) * (q + 655);
++        s += (p ^ 360) * (q + 668); t += (p ^ 360) * (q + 668);
++        s += (p ^ 367) * (q + 681); t += (p ^ 367) * (q + 681);
++        s += (p ^ 374) * (q + 694); t += (p ^ 374) * (q + 694);
++        s += (p ^ 381) * (q + 707); t += (p ^ 381) * (q + 707);
++        s += (p ^ 388) * (q + 720); t += (p ^ 388) * (q + 720);
++        s += (p ^ 395) * (q + 733); t += (p ^ 395) * (q + 733);
++        s += (p ^ 402) * (q + 746); t += (p ^ 402) * (q + 746);
++        s += (p ^ 409) * (q + 759); t += (p ^ 409) * (q + 759);
++        s += (p ^ 416) * (q + 772); t += (p ^ 416) * (q + 772);
++        s += (p ^ 423) * (q + 785); t += (p ^ 423) * (q + 785);
++        s += (p ^ 430) * (q + 798); t += (p ^ 430) * (q + 798);
++        s += (p ^ 437) * (q + 811); t += (p ^ 437) * (q + 811);
++        s += (p ^ 444) * (q + 824); t += (p ^ 444) * (q + 824);
++        s += (p ^ 451) * (q + 837); t += (p ^ 451) * (q + 837);
++        s += (p ^ 458) * (q + 850); t += (p ^ 458) * (q + 850);
++        s += (p ^ 465) * (q + 863); t += (p ^ 465) * (q + 863);
++        s += (p ^ 472) * (q + 876); t += (p ^ 472) * (q + 876);
++        s += (p ^ 479) * (q + 889); t += (p ^ 479) * (q + 889);
++        s += (p ^ 486) * (q + 902); t += (p ^ 486) * (q + 902);
++        s_sink = s + t;
++
++        object[][] box = new object[2][];
++        box[0] = h.A;
++        box[1] = h.A;
++        if (box[0].GetType() == typeof(object[]))
++        {
++            Span<object> span = box[1];
++            span[0] = new object();
++        }
++    }
++
++    // x = 1 is in bounds; idx is 1, or 8 (and the access throws) when a != b.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static int BranchOnTwoLoads(Holder h, int[] arr, int x, int p, int q, out int sum)
++    {
++        int s = 0, t = 0;
++        s += (p ^ 3) * (q + 5); t += (p ^ 3) * (q + 5);
++        s += (p ^ 10) * (q + 18); t += (p ^ 10) * (q + 18);
++        s += (p ^ 17) * (q + 31); t += (p ^ 17) * (q + 31);
++        s += (p ^ 24) * (q + 44); t += (p ^ 24) * (q + 44);
++        s += (p ^ 31) * (q + 57); t += (p ^ 31) * (q + 57);
++        s += (p ^ 38) * (q + 70); t += (p ^ 38) * (q + 70);
++        s += (p ^ 45) * (q + 83); t += (p ^ 45) * (q + 83);
++        s += (p ^ 52) * (q + 96); t += (p ^ 52) * (q + 96);
++        s += (p ^ 59) * (q + 109); t += (p ^ 59) * (q + 109);
++        s += (p ^ 66) * (q + 122); t += (p ^ 66) * (q + 122);
++        s += (p ^ 73) * (q + 135); t += (p ^ 73) * (q + 135);
++        s += (p ^ 80) * (q + 148); t += (p ^ 80) * (q + 148);
++        s += (p ^ 87) * (q + 161); t += (p ^ 87) * (q + 161);
++        s += (p ^ 94) * (q + 174); t += (p ^ 94) * (q + 174);
++        s += (p ^ 101) * (q + 187); t += (p ^ 101) * (q + 187);
++        s += (p ^ 108) * (q + 200); t += (p ^ 108) * (q + 200);
++        s += (p ^ 115) * (q + 213); t += (p ^ 115) * (q + 213);
++        s += (p ^ 122) * (q + 226); t += (p ^ 122) * (q + 226);
++        s += (p ^ 129) * (q + 239); t += (p ^ 129) * (q + 239);
++        s += (p ^ 136) * (q + 252); t += (p ^ 136) * (q + 252);
++        s += (p ^ 143) * (q + 265); t += (p ^ 143) * (q + 265);
++        s += (p ^ 150) * (q + 278); t += (p ^ 150) * (q + 278);
++        s += (p ^ 157) * (q + 291); t += (p ^ 157) * (q + 291);
++        s += (p ^ 164) * (q + 304); t += (p ^ 164) * (q + 304);
++        s += (p ^ 171) * (q + 317); t += (p ^ 171) * (q + 317);
++        s += (p ^ 178) * (q + 330); t += (p ^ 178) * (q + 330);
++        s += (p ^ 185) * (q + 343); t += (p ^ 185) * (q + 343);
++        s += (p ^ 192) * (q + 356); t += (p ^ 192) * (q + 356);
++        s += (p ^ 199) * (q + 369); t += (p ^ 199) * (q + 369);
++        s += (p ^ 206) * (q + 382); t += (p ^ 206) * (q + 382);
++        s += (p ^ 213) * (q + 395); t += (p ^ 213) * (q + 395);
++        s += (p ^ 220) * (q + 408); t += (p ^ 220) * (q + 408);
++        s += (p ^ 227) * (q + 421); t += (p ^ 227) * (q + 421);
++        s += (p ^ 234) * (q + 434); t += (p ^ 234) * (q + 434);
++        s += (p ^ 241) * (q + 447); t += (p ^ 241) * (q + 447);
++        s += (p ^ 248) * (q + 460); t += (p ^ 248) * (q + 460);
++        s += (p ^ 255) * (q + 473); t += (p ^ 255) * (q + 473);
++        s += (p ^ 262) * (q + 486); t += (p ^ 262) * (q + 486);
++        s += (p ^ 269) * (q + 499); t += (p ^ 269) * (q + 499);
++        s += (p ^ 276) * (q + 512); t += (p ^ 276) * (q + 512);
++        s += (p ^ 283) * (q + 525); t += (p ^ 283) * (q + 525);
++        s += (p ^ 290) * (q + 538); t += (p ^ 290) * (q + 538);
++        s += (p ^ 297) * (q + 551); t += (p ^ 297) * (q + 551);
++        s += (p ^ 304) * (q + 564); t += (p ^ 304) * (q + 564);
++        s += (p ^ 311) * (q + 577); t += (p ^ 311) * (q + 577);
++        s += (p ^ 318) * (q + 590); t += (p ^ 318) * (q + 590);
++        s += (p ^ 325) * (q + 603); t += (p ^ 325) * (q + 603);
++        s += (p ^ 332) * (q + 616); t += (p ^ 332) * (q + 616);
++        s += (p ^ 339) * (q + 629); t += (p ^ 339) * (q + 629);
++        s += (p ^ 346) * (q + 642); t += (p ^ 346) * (q + 642);
++        s += (p ^ 353) * (q + 655); t += (p ^ 353) * (q + 655);
++        s += (p ^ 360) * (q + 668); t += (p ^ 360) * (q + 668);
++        s += (p ^ 367) * (q + 681); t += (p ^ 367) * (q + 681);
++        s += (p ^ 374) * (q + 694); t += (p ^ 374) * (q + 694);
++        s += (p ^ 381) * (q + 707); t += (p ^ 381) * (q + 707);
++        s += (p ^ 388) * (q + 720); t += (p ^ 388) * (q + 720);
++        s += (p ^ 395) * (q + 733); t += (p ^ 395) * (q + 733);
++        s += (p ^ 402) * (q + 746); t += (p ^ 402) * (q + 746);
++        s += (p ^ 409) * (q + 759); t += (p ^ 409) * (q + 759);
++        s += (p ^ 416) * (q + 772); t += (p ^ 416) * (q + 772);
++        s += (p ^ 423) * (q + 785); t += (p ^ 423) * (q + 785);
++        s += (p ^ 430) * (q + 798); t += (p ^ 430) * (q + 798);
++        s += (p ^ 437) * (q + 811); t += (p ^ 437) * (q + 811);
++        s += (p ^ 444) * (q + 824); t += (p ^ 444) * (q + 824);
++        s += (p ^ 451) * (q + 837); t += (p ^ 451) * (q + 837);
++        s += (p ^ 458) * (q + 850); t += (p ^ 458) * (q + 850);
++        s += (p ^ 465) * (q + 863); t += (p ^ 465) * (q + 863);
++        s += (p ^ 472) * (q + 876); t += (p ^ 472) * (q + 876);
++        s += (p ^ 479) * (q + 889); t += (p ^ 479) * (q + 889);
++        s += (p ^ 486) * (q + 902); t += (p ^ 486) * (q + 902);
++        s_sink = s + t;
++
++        int a = h.N;
++        int b = h.N;
++        int idx = x;
++        if (a != b)
++            idx = 8;
++        sum = a * 3 + b;
++        if ((uint)x < (uint)arr.Length)
++            return arr[idx];
++        return -1;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static bool IsNonString(object o) => (o != null) && (o.GetType() != typeof(string));
++
++    private static void Fail(string what)
++    {
++        s_failure = what;
++        s_stop = true;
++    }
++
++    private static void Writer(Holder h, object[] objects, string[] strings)
++    {
++        while (!s_stop)
++        {
++            Volatile.Write(ref h.N, 1);
++            Volatile.Write(ref h.N, 8);
++            Volatile.Write(ref h.N, 2);
++            h.A = objects;
++            h.A = strings;
++        }
++    }
++
++    private static void IntVictim(Holder h)
++    {
++        int[] arr = new int[4];
++        int[] guard = new int[16];
++        guard.AsSpan().Fill(Sentinel);
++        while (!s_stop)
++        {
++            try
++            {
++                int r = CheckOneUseOther(h, arr, 3, 5);
++                if ((r != 0) && (r != -1))
++                    Fail("an unchecked index read past an int[]");
++            }
++            catch (IndexOutOfRangeException)
++            {
++            }
++        }
++        GC.KeepAlive(guard);
++    }
++
++    private static void RefVictim(Holder h, string[] strings)
++    {
++        while (!s_stop)
++        {
++            try
++            {
++                TestOneSpanOther(h, 3, 5);
++            }
++            catch (ArrayTypeMismatchException)
++            {
++            }
++            if (IsNonString(strings[0]))
++            {
++                strings[0] = "s";
++                Fail("a plain object was stored into a string[]");
++            }
++        }
++    }
++
++    private static void BranchVictim(Holder h)
++    {
++        int[] arr = new int[] { 77, 77, 77, 77 };
++        while (!s_stop)
++        {
++            int sum = 0;
++            try
++            {
++                int r = BranchOnTwoLoads(h, arr, 1, 3, 5, out sum);
++                // a == b gives sum 4a; a != b had to set idx = 8 and throw.
++                if ((r != 77) || ((sum & 3) != 0))
++                    Fail("a branch on two loads of a field was skipped although they differed");
++            }
++            catch (IndexOutOfRangeException)
++            {
++            }
++        }
++    }
++
++    [Fact]
++    public static int TestEntryPoint()
++    {
++        if (Environment.ProcessorCount < 2)
++        {
++            return 100;
++        }
++
++        var strings = new string[] { "s", "t" };
++        var h = new Holder { A = new object[2] };
++        var threads = new Thread[]
++        {
++            new Thread(() => Writer(h, new object[2], strings)),
++            new Thread(() => IntVictim(h)),
++            new Thread(() => RefVictim(h, strings)),
++            new Thread(() => BranchVictim(h)),
++        };
++
++        foreach (Thread thread in threads)
++            thread.Start();
++
++        // Without the fix this fails within milliseconds.
++        Thread.Sleep(2000);
++        s_stop = true;
++
++        foreach (Thread thread in threads)
++            thread.Join();
++
++        if (s_failure != null)
++        {
++            Console.WriteLine(s_failure);
++            return 101;
++        }
++
++        return 100;
++    }
++}
+\ No newline at end of file
+diff --git a/src/tests/JIT/Regression/JitBlue/RacyStackArray/RacyStackArray.csproj b/src/tests/JIT/Regression/JitBlue/RacyStackArray/RacyStackArray.csproj
+new file mode 100644
+index 00000000000..0f35c3ab58b
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/RacyStackArray/RacyStackArray.csproj
+@@ -0,0 +1,13 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <Optimize>True</Optimize>
++    <!-- Needed for CLRTestEnvironmentVariable -->
++    <RequiresProcessIsolation>true</RequiresProcessIsolation>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="$(MSBuildProjectName).cs" />
++
++    <!-- Optimize the racing methods on their first call -->
++    <CLRTestEnvironmentVariable Include="DOTNET_TieredCompilation" Value="0" />
++  </ItemGroup>
++</Project>
 diff --git a/src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.cs b/src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.cs
 new file mode 100644
-index 00000000000..4277e922ac0
+index 00000000000..e0c13295bc0
 --- /dev/null
 +++ b/src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.cs
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,232 @@
 +// Licensed to the .NET Foundation under one or more agreements.
 +// The .NET Foundation licenses this file to you under the MIT license.
 +
@@ -1663,7 +2384,8 @@ index 00000000000..4277e922ac0
 +// - after h.A = x, a type test on the reload h.A decided the covariance check of a Span over x
 +//   (redundant branch elimination folded it), and a plain object went into a string[];
 +// - after t.F = arr and t.G = arr, the loads of t.F (an object field) and t.G (an int[] field)
-+//   were one value, so the int[] local got whatever another thread stored to t.F.
++//   were one value, so the int[] local got whatever another thread stored to t.F;
++// - the same through the members of a struct field and of a ValueTuple field written whole.
 +//
 +// Detection reads the suspect slot as object and compares its type in a method that is not
 +// inlined, or compares an int read inside the other array with a sentinel. A non-string put in
@@ -1685,6 +2407,22 @@ index 00000000000..4277e922ac0
 +{
 +    public object F;
 +    public int[] G;
++}
++
++public struct TwoMembers
++{
++    public object F;
++    public int[] G;
++}
++
++public sealed class StructHolder
++{
++    public TwoMembers P;
++}
++
++public sealed class TupleHolder
++{
++    public (object F, int[] G) T;
 +}
 +
 +public class RacyStoreForwarding
@@ -1718,6 +2456,31 @@ index 00000000000..4277e922ac0
 +        s_sink = o;
 +        return g[i];
 +    }
++
++    // As TwoFieldsOneValue, through the members of a struct field written whole.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static object StructMembersOneValue(StructHolder h, int[] arr)
++    {
++        h.P = new TwoMembers { F = arr, G = arr };
++        object o = h.P.F;
++        int[] g = h.P.G;
++        s_sink = o;
++        return g;
++    }
++
++    // As TwoFieldsOneValue, through the members of a ValueTuple field written whole.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static object TupleMembersOneValue(TupleHolder h, int[] arr)
++    {
++        h.T = (arr, arr);
++        object o = h.T.F;
++        int[] g = h.T.G;
++        s_sink = o;
++        return g;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static bool IsIntArray(object o) => (o != null) && (o.GetType() == typeof(int[]));
 +
 +    [MethodImpl(MethodImplOptions.NoInlining)]
 +    private static bool IsNonString(object o) => (o != null) && (o.GetType() != typeof(string));
@@ -1779,6 +2542,29 @@ index 00000000000..4277e922ac0
 +        }
 +    }
 +
++    private static void MembersVictim(StructHolder sh, TupleHolder th)
++    {
++        int[] arr = new int[4];
++        while (!s_stop)
++        {
++            if (!IsIntArray(StructMembersOneValue(sh, arr)) || !IsIntArray(TupleMembersOneValue(th, arr)))
++            {
++                Fail("an int[] local read another object through a struct member");
++            }
++        }
++    }
++
++    private static void MembersSwapper(StructHolder sh, TupleHolder th)
++    {
++        string[] strings = new string[] { "a", "b" };
++        int[] arr = new int[4];
++        while (!s_stop)
++        {
++            sh.P = new TwoMembers { F = strings, G = arr };
++            th.T = (strings, arr);
++        }
++    }
++
 +    [Fact]
 +    public static int TestEntryPoint()
 +    {
@@ -1790,12 +2576,16 @@ index 00000000000..4277e922ac0
 +        var h = new Holder();
 +        var strings = new string[] { "s0", "s1" };
 +        var t = new TwoFields();
++        var sh = new StructHolder();
++        var th = new TupleHolder();
 +        var threads = new Thread[]
 +        {
 +            new Thread(() => TypeTestVictim(h, strings)),
 +            new Thread(() => TypeTestSwapper(h)),
 +            new Thread(() => TwoFieldsVictim(t)),
 +            new Thread(() => TwoFieldsSwapper(t)),
++            new Thread(() => MembersVictim(sh, th)),
++            new Thread(() => MembersSwapper(sh, th)),
 +        };
 +
 +        foreach (Thread thread in threads)
