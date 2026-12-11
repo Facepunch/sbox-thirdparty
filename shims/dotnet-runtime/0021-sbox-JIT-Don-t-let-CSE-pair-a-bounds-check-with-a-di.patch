@@ -44,172 +44,145 @@ outright, as in
 
 where both stores were checked against the length read by the condition.
 
+Two things are changed: what a liberal VN of a heap load may equal, and
+which VN CSE keys a candidate on.
+
+Liberal value numbering forwarded a store to later loads: after h.A = x,
+the load h.A got the VN of x. Another thread may store to h.A in between,
+so the load does not have to return x; but every phase that relates trees
+through liberal VNs treated the two as one value, and what it proved
+about one (a type, a length, a bounds check, a covariance check) was
+applied to the other. Stock 11.0.1 does this:
+
+    h.A = x;                                   // x: a string[] as object[]
+    if (h.A.GetType() == typeof(object[]))     // reload: another thread's object[]
+    {
+        Span<object> s = x;                    // RBO folded the ctor's covariance
+        s[0] = new object();                   // check: an object in a string[]
+    }
+
+    t.F = arr; t.G = arr;                      // F: object, G: int[]
+    object o = t.F; int[] g = t.G;             // CSE: g = o, another thread's
+    return g[i];                               // object read as an int[]
+
+and likewise a span's data reference over the reload CSE'd with the one
+over x while its length stayed on the reload, an element of a reloaded
+object[] given to a load of the string[] that was stored, or the importer's
+omitted covariance check of b[j] = b[i] undone by taking b[i] from the
+array stored before the reload.
+
+The loads of object fields, statics and elements of heap arrays
+(fgValueNumberFieldLoad, fgValueNumberArrayElemLoad) now select from the
+heap without forwarding a store (VNForMapSelect's forwardStores): a load
+that reaches a store to its location gets select(store, location), a VN
+of its own that every load reaching the same store shares, but never the
+stored value, nor the VN of a load of another location the value was also
+stored to. Two loads of a location with no store to it in between keep
+the same liberal VN. Elements of arrays allocated on the stack, and
+address-exposed locals, still forward. The selection is cached apart from
+forwarding ones, and records the store as a memory dependency, so loop
+hoisting keeps it in the loop.
+
 Conservative VNs are what tells loads apart, and the other phases that
 reason about bounds (assertion prop, range check, bounds check coalescing,
-copy prop) already use them. CSE now keys a candidate by how it reads
-racy locals, locals whose liberal and conservative VNs differ because
-they hold a value some other tree loaded from memory another thread can
-write (optLoadedLocalKind):
+copy prop) already use them. CSE now keys a candidate by the racy locals
+it reads, locals whose liberal and conservative VNs differ because they
+hold a value some other tree loaded from memory another thread can write
+(optReadsLoadedLocal):
 
-- None: the tree reads no racy local (ARR_LENGTH(IND(x)), x.f + 1,
-  hoisted copies, anything over parameters). Replacing it as a whole is a
-  possible outcome of the race. Liberal key, as before.
-- Direct: the tree reads a racy local. Conservative key, so it is only
-  merged with trees that read the same loads.
-- Exempt: the tree reads racy locals only as the address of a typed load
-  of an object field, an array element or a static that is not a
-  reference element and does not state the extent of its own object
-  (n.f, a[i] of a value type). The value is a racy read of a location
-  with a declared type, and the same field or element of another load of
-  the reference keeps the program type and memory safe. Liberal key, in a
-  space of its own (CSEdsc::csdIsExemptKey).
-
-CSE pairs trees by key, so whatever lets a tree keep a liberal key has to
-hold for every tree it can be paired with. That is why exempt trees have
-their own key space: an exempt tree over a reload must not become the def
-of the same tree over the local whose value was stored to the field,
-which reads no racy local, has the same liberal VN after store forwarding
-and may be used for anything. It is also why these are not exempt:
-
-- Elements of arrays of references. The heap VNs of all such arrays share
-  one element type, so after h.A = x, with H.A an object[] and x a
-  string[], x[i], which the JIT takes to be a string, was CSE'd with
-  h.A[i] and got the element of an object[] another thread had stored to
-  the field.
-- String._stringLength and RawArrayData.Length: code trusts them to
-  access the object's data.
-- Loads through other pointers: trusted code reading a method table's
-  flags through RuntimeHelpers.GetMethodTable(obj) learns something about
-  obj and must not be given another object's flags. Method table loads
-  themselves are invariant loads and are keyed like ARR_LENGTH.
-
-optReadsLoadedLocal, which RBO uses, says whether a tree reads a racy
-local at all.
+- A tree that reads none keeps its liberal key. Its loads happen inside
+  it, and another tree with the same liberal VN loads the same locations
+  with no store in between, so replacing it as a whole is an outcome the
+  race allows.
+- A tree whose racy locals all hold one load (one conservative VN, as a
+  local and its copies have) keeps a liberal key but is only paired with
+  trees over that same load (CSEdsc::csdLoadVN): those locals are one
+  object for both trees, and the rest is as above. Two different loads
+  never pair, so no length, field, element or null check moves from one
+  object to another.
+- Any other tree that reads a racy local is keyed on its conservative VN
+  (CSEdsc::csdIsConservativeKey).
 
 "The liberal and conservative VNs of a tree agree" is taken to mean that
 the tree reads no racy local. That holds only if every conservative VN is
-built from the conservative VNs of the operands, and two value numbering
-sites did not do that:
+built from the conservative VNs of the operands, which three places did
+not do:
 
 - fgValueNumberArrIndexAddr gave ARR_ADDR VNF_PtrToArrElem over the
-  liberal VNs of the array and the index, for both kinds;
+  liberal VNs of the array and the index, for both kinds, so a span's
+  data reference, Unsafe.Add(ref GetArrayDataReference(tmp2), k), looked
+  like a tree that reads nothing racy. ARR_ADDR now gets its conservative
+  VN from the conservative VNs of the array and the index
+  (ParseArrayAddress takes the VN kind; which tree is the array is still
+  decided from the liberal VNs, so both parses find the same one).
 - ExtendPtrVN, for a constant added to such an address (and to a static's
-  address), extended the operand's liberal VN, again for both kinds.
+  address), extended the operand's liberal VN for both kinds. It now
+  extends each kind from the same kind.
+- A char of a constant string was folded for both kinds from the liberal
+  address. It is now only folded when the address is the same for both.
 
-So the data reference of a span over a load of a field,
-Unsafe.Add(ref GetArrayDataReference(tmp2), k), looked like a tree that
-reads nothing racy and was CSE'd with the data reference over another
-load, while the span's length stayed on tmp2:
-
-    var a = x.AsSpan(k, 1);
-    h.A = x;                    // the reload below has x's liberal VN
-    var b = h.A.AsSpan(k, 8);   // checks k + 8 <= tmp2.Length
-    return a[0] + b[7];         // reads x[k + 7]
-
-Vector128/256.Create(array, index) and ReadOnlySpan<T>'s (array, start,
-length) constructor have the same shape. Stock 11.0.1 splits the same
-pair in its Tier1 code (with synthesized PGO it declines the length CSE
-on its own). ARR_ADDR now gets its conservative VN from the conservative
-VNs of the array and the index (ParseArrayAddress takes the VN kind;
-which tree is the array is still decided from the liberal VNs, so both
-parses find the same one), and ExtendPtrVN extends each kind from the
-same kind of its operand. Addresses over locals whose two VNs agree
-number exactly as before.
-
-The importer omits the covariance check of arr[j] = arr[i] on one array
-local, because the value is an element of the very array it goes to. CSE
-could take the value, its address or the store's address from a tree over
-another array with the same liberal VN:
-
-    object x = p[i];       // p: an object[] holding a non-string
-    h.A = p;
-    object[] b = h.A;      // another thread stored a string[]
-    b[j] = b[i];           // stored x into the string[], unchecked
-
-and likewise p[i] = null; h.A = p; b = h.A; b[i] = b[k] with p a
-string[] stored the element of another thread's object[] into p. Stock
-11.0.1 does both. With the keys above every tree of such a store that
-reads a racy local is keyed conservatively; in addition,
-optCSE_PinCovariantStoreOperands keys the address and the value of every
-in-place store of a reference into an array of references, and the values
-stored to the temp the importer spills such a value to, on their
-conservative VNs, so the check the importer omitted keeps holding
-whatever value numbering forwards.
+The comparison also includes the exception sets, so a COMMA that checks a
+racy local counts as reading it.
 
 Cost, PMI over every framework assembly and the sbox engine assemblies
 (217k methods), against stock 11.0.1 for this commit together with the
-RBO and strength reduction ones: 7,183 methods' code changes, the total
-grows by 81 KB (0.2%), and 943 methods keep a bounds check they
-eliminated before. The commonest loss is repeated reads of an element of
-a reference array through two loads of the field holding it, and the
-length of an array field loaded twice, which now stay two loads with two
-checks.
+RBO and strength reduction ones: 7,830 methods' code changes, the total
+grows by 90 KB (0.2%), and 1,056 methods keep a bounds check they
+eliminated before. Not forwarding stores is 2.4 KB of that. The commonest
+losses are two separate loads of one field or static (often an inlined
+argument read twice), whose accesses no longer share checks, the length
+of an array field loaded twice, and loads after this thread's own store
+to the same location: a field read back after it was written, or a new
+array stored to a field and indexed through it, which loses its known
+length.
 
 The tests under JitBlue run two seconds each with tiering off and only
-read. RacyArrayLengthCse has the length shapes above. RacySpanAddressCse makes spans over loads of a field another thread
-keeps switching between a short and a long array, the short one followed
-by sentinels: a span over x, x stored to the field and a span over the
-reload, in both orders; two loads without a store; and an in-element
-store through a reload followed by Vector256.Create or new Vector<T> over
-the array that was stored. RacyCovariantStoreCse switches a field between
-an object[] holding a non-string and a string[] and checks, through a
-method that is not inlined, that no string[] slot and no string ends up
-holding the non-string.
+read. RacyArrayLengthCse has the length shapes above. RacySpanAddressCse
+makes spans over loads of a field another thread keeps switching between
+a short and a long array, the short one followed by sentinels: a span
+over x, x stored to the field and a span over the reload, in both orders;
+two loads without a store; and an in-element store through a reload
+followed by Vector256.Create or new Vector<T> over the array that was
+stored. RacyCovariantStoreCse switches a field between an object[]
+holding a non-string and a string[] and checks, through a method that is
+not inlined, that no string[] slot and no string ends up holding the
+non-string. RacyStoreForwarding has the two shapes shown above for store
+forwarding.
 ---
- src/coreclr/jit/compiler.h                    |  19 +
- src/coreclr/jit/gentree.cpp                   |  32 +-
+ src/coreclr/jit/compiler.h                    |   2 +
+ src/coreclr/jit/gentree.cpp                   |  32 ++-
  src/coreclr/jit/gentree.h                     |   5 +-
- src/coreclr/jit/optcse.cpp                    | 418 ++++++++++++++++--
- src/coreclr/jit/optcse.h                      |   6 +
- src/coreclr/jit/valuenum.cpp                  |  69 ++-
- src/coreclr/jit/valuenum.h                    |   4 +-
- .../RacyArrayLengthCse/RacyArrayLengthCse.cs  | 194 ++++++++
+ src/coreclr/jit/optcse.cpp                    | 212 ++++++++++++++---
+ src/coreclr/jit/optcse.h                      |   7 +
+ src/coreclr/jit/valuenum.cpp                  | 143 ++++++++---
+ src/coreclr/jit/valuenum.h                    |  11 +-
+ .../RacyArrayLengthCse/RacyArrayLengthCse.cs  | 194 +++++++++++++++
  .../RacyArrayLengthCse.csproj                 |  13 +
- .../RacyCovariantStoreCse.cs                  | 163 +++++++
+ .../RacyCovariantStoreCse.cs                  | 163 +++++++++++++
  .../RacyCovariantStoreCse.csproj              |  13 +
- .../RacySpanAddressCse/RacySpanAddressCse.cs  | 224 ++++++++++
+ .../RacySpanAddressCse/RacySpanAddressCse.cs  | 224 ++++++++++++++++++
  .../RacySpanAddressCse.csproj                 |  13 +
- 13 files changed, 1116 insertions(+), 57 deletions(-)
+ .../RacyStoreForwarding.cs                    | 163 +++++++++++++
+ .../RacyStoreForwarding.csproj                |  13 +
+ 15 files changed, 1130 insertions(+), 78 deletions(-)
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.cs
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.csproj
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyCovariantStoreCse/RacyCovariantStoreCse.cs
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyCovariantStoreCse/RacyCovariantStoreCse.csproj
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacySpanAddressCse/RacySpanAddressCse.cs
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacySpanAddressCse/RacySpanAddressCse.csproj
+ create mode 100644 src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.cs
+ create mode 100644 src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.csproj
 
 diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
-index 5aed1e46e8b..347dbe1c82b 100644
+index 5aed1e46e8b..7c19f22f1ad 100644
 --- a/src/coreclr/jit/compiler.h
 +++ b/src/coreclr/jit/compiler.h
-@@ -7945,6 +7945,7 @@ protected:
-     size_t              optCSEhashMaxCountBeforeResize; // Number of entries before resize
-     CSEdsc**            optCSEhash;
-     CSEdsc**            optCSEtab;
-+    NodeToUnsignedMap*  optCSEpinnedNodes = nullptr; // see optCSE_PinCovariantStoreOperands
- 
-     void optCSEstop();
- 
-@@ -8039,6 +8040,24 @@ protected:
+@@ -8039,6 +8039,8 @@ protected:
  
      bool optIsCSEcandidate(GenTree* tree, bool isReturn = false);
  
-+    // How a tree depends on locals holding a load another thread may race with (see optLoadedLocalKind)
-+    enum class LoadedLocalKind
-+    {
-+        None,   // it reads no such local
-+        Exempt, // it reads such locals only inside exempt typed heap loads
-+        Direct, // it reads such a local otherwise
-+    };
-+
-+    LoadedLocalKind optLoadedLocalKind(GenTree* tree);
-+    bool            optReadsLoadedLocal(GenTree* tree);
-+
-+    typedef JitHashTable<CORINFO_FIELD_HANDLE, JitPtrKeyFuncs<struct CORINFO_FIELD_STRUCT_>, bool> FieldHandleToBoolMap;
-+    FieldHandleToBoolMap* optObjectSizeFields = nullptr; // cache for optIsObjectSizeField
-+    bool                  optIsObjectSizeField(CORINFO_FIELD_HANDLE fld);
-+
-+    void optCSE_PinCovariantStoreOperands();
-+    bool optCSE_IsPinned(GenTree* tree);
++    bool optReadsLoadedLocal(GenTree* tree, ValueNum* loadVN = nullptr);
 +
      // lclNumIsTrueCSE returns true if the LclVar was introduced by the CSE phase of the compiler
      //
@@ -341,151 +314,122 @@ index 33402bcab27..8bdccfcbbff 100644
  
  // GenTreeArrCommon -- A parent class for GenTreeArrLen, GenTreeMDArr
 diff --git a/src/coreclr/jit/optcse.cpp b/src/coreclr/jit/optcse.cpp
-index 8250d119a4e..8a85af17fa0 100644
+index 8250d119a4e..ef74ebc9ede 100644
 --- a/src/coreclr/jit/optcse.cpp
 +++ b/src/coreclr/jit/optcse.cpp
-@@ -482,6 +482,9 @@ void Compiler::optValnumCSE_Init()
+@@ -482,6 +482,7 @@ void Compiler::optValnumCSE_Init()
  
      optCSECandidateCount = 0;
      optDoCSE             = false; // Stays false until we find duplicate CSE tree
 +
-+    // Set in optValnumCSE_Locate
-+    optCSEpinnedNodes = nullptr;
  }
  
  unsigned optCSEKeyToHashIndex(size_t key, size_t optCSEhashSize)
-@@ -498,6 +501,328 @@ unsigned optCSEKeyToHashIndex(size_t key, size_t optCSEhashSize)
+@@ -498,6 +499,131 @@ unsigned optCSEKeyToHashIndex(size_t key, size_t optCSEhashSize)
      return hash % optCSEhashSize;
  }
  
 +//---------------------------------------------------------------------------
-+// optLoadedLocalKind: Classify how the value of a tree depends on locals that
-+//   hold the result of a load another thread may race with.
++// optReadsLoadedLocal: Check whether the value of a tree is computed from a
++//   local that holds the result of a load another thread may race with.
 +//
 +// Arguments:
-+//    tree - The tree
++//    tree    - The tree
++//    loadVN  - [out, optional] when the tree reads such locals, the conservative VN
++//              they all have if there is just one (the load they all hold), NoVN otherwise
 +//
 +// Returns:
-+//    LoadedLocalKind::Direct if the tree reads such a local outside of an exempt
-+//    typed heap load (see below); LoadedLocalKind::Exempt if it reads such locals
-+//    only inside exempt typed heap loads; LoadedLocalKind::None otherwise.
++//    true if the tree reads such a local anywhere in it.
 +//
 +// Notes:
-+//    Two loads of the same field get the same liberal VN even though another
-+//    thread may store to the field between them, and the heap's liberal VNs
-+//    forward a value stored to a field to later loads of it. A local holding
-+//    such a load is a single read: every use of it must see the same object.
-+//    Morph relies on that when it expands an array access (one local for the
-+//    length in the bounds check and for the element address), and so does code
-+//    that checks a local and then accesses memory through it without a further
-+//    check (Span<T>'s constructors, for example). Treating a tree that reads such
-+//    a local, e.g. ARR_LENGTH(tmp2), as equal to the same tree over another load
-+//    tmp1, or over a local x whose value was stored to the field, because their
-+//    liberal VNs match, lets the check test one object while the access uses
-+//    another. The conservative VN of such a tree tells the loads apart, so a
-+//    Direct tree may only be replaced or folded on the strength of another tree
++//    Two loads of the same location get the same liberal VN even though another
++//    thread may store to it between them. A local holding such a load is a
++//    single read: every use of it must see the same object. Morph relies on
++//    that when it expands an array access (one local for the length in the
++//    bounds check and for the element address), and so does code that checks a
++//    local and then accesses memory through it without a further check
++//    (Span<T>'s constructors, the covariance check omitted for arr[i] = arr[j],
++//    a type test guarding a cast). Treating a tree that reads such a local, e.g.
++//    ARR_LENGTH(tmp2), tmp2.f or tmp2[i], as equal to the same tree over another
++//    load tmp1 because their liberal VNs match lets one object's check or field
++//    stand in for another's. The conservative VN of such a tree tells the loads
++//    apart, so it may only be replaced or folded on the strength of another tree
 +//    through conservative VNs.
 +//
-+//    Exempt typed heap loads are loads of an object field, a static, or an
-+//    element of an array of values (IND and BLK, not invariant, whose address is
-+//    a field or array element address). Their value is a racy read of a location
-+//    with a declared type, and the liberal VN of such a load names that location
-+//    by its field handle or element type, so a load with the same liberal VN
-+//    reads a location of the same declared type. Exempt trees may keep liberal
-+//    VNs in CSE, but only among themselves: CSE keys them in a space of their own,
-+//    so every member of such a group reads the racy locals only through typed
-+//    loads of the same locations, and replacing one by another gives each use a
-+//    value its location could hold; a tree over a local whose value was merely
-+//    forwarded to such a load never joins the group. RBO relates two relops through
-+//    liberal VNs only if neither reads a racy local at all (optReadsLoadedLocal).
-+//    Not exempt are
-+//    - elements of arrays of references: the heap VNs of all such arrays share
-+//      one element type, so a load of x[i] with x a string[], which the JIT takes
-+//      to be a string, could be given an element of an object[] whose liberal VN
-+//      matched;
-+//    - fields that state the extent of their own object (String._stringLength,
-+//      RawArrayData.Length), which code trusts to access the object's data;
-+//    - loads through other addresses: a method table's flags read through
-+//      RuntimeHelpers.GetMethodTable(obj) tell something about obj, as its
-+//      length or its method table (an invariant load) do.
++//    Trees for which this returns false may use liberal VNs. They read only
++//    locals whose two VNs agree (parameters, new objects, constants, locals
++//    computed from those) and loads that happen inside them. The liberal VN of a
++//    heap load is a function of its location and of the memory state, never the
++//    value this thread last stored there (fgValueNumberFieldLoad), so two such
++//    trees with the same liberal VN load the same locations with no store to
++//    them in between; replacing the later one as a whole by the earlier one's
++//    value is one of the outcomes the race allows, and no other tree sees the
++//    later one's loads.
 +//
-+//    Taking "liberal and conservative VNs agree" as "reads no such local" relies
-+//    on value numbering building every conservative VN from the conservative VNs
-+//    of its operands, element addresses included (see fgValueNumberArrIndexAddr).
++//    "The two VNs agree" compares the exception sets too: a tree whose value does
++//    not depend on a racy local may still check one (a COMMA carrying a bounds
++//    check), and a key built from its liberal VN would include that check's
++//    liberal exception.
 +//
-+Compiler::LoadedLocalKind Compiler::optLoadedLocalKind(GenTree* tree)
++//    Taking "the two VNs agree" as "reads no such local" relies on value
++//    numbering building every conservative VN from the conservative VNs of its
++//    operands, element addresses included (see fgValueNumberArrIndexAddr).
++//
++//    Two trees whose racy locals all hold one and the same load (have the same
++//    conservative VN, e.g. a local and its copy) may still be related through
++//    liberal VNs (CSE does, see optValnumCSE_Index): those locals hold one object
++//    for both, and the rest of each tree is as above, so the later one computes
++//    the earlier one's value in an execution where its own loads return what the
++//    earlier one's did. What must not happen is pairing
++//    trees over two loads (tmp1.f, tmp2.f), which would give one object's field,
++//    length or null check to another.
++//
++bool Compiler::optReadsLoadedLocal(GenTree* tree, ValueNum* loadVN)
 +{
-+    auto vnsAgree = [this](GenTree* node) {
++    auto vnsAgree = [](GenTree* node) {
 +        ValueNumPair vnp = node->gtVNPair;
-+        return vnp.BothDefined() &&
-+               (vnStore->VNNormalValue(vnp.GetLiberal()) == vnStore->VNNormalValue(vnp.GetConservative()));
++        return vnp.BothDefined() && vnp.BothEqual();
 +    };
 +
-+    auto isExemptTypedHeapLoad = [this](GenTree* node) {
-+        if (!node->OperIs(GT_IND, GT_BLK) || ((node->gtFlags & GTF_IND_INVARIANT) != 0))
-+        {
-+            return false;
-+        }
-+
-+        GenTree* const  addr     = node->AsIndir()->Addr();
-+        GenTreeArrAddr* arrAddr  = nullptr;
-+        GenTree*        baseAddr = nullptr;
-+        FieldSeq*       fldSeq   = nullptr;
-+        ssize_t         offset   = 0;
-+
-+        if (addr->IsArrayAddr(&arrAddr))
-+        {
-+            return arrAddr->GetElemType() != TYP_REF;
-+        }
-+
-+        if (addr->TypeIs(TYP_I_IMPL, TYP_BYREF, TYP_REF) && addr->IsFieldAddr(this, &baseAddr, &fldSeq, &offset))
-+        {
-+            return (baseAddr == nullptr) || !optIsObjectSizeField(fldSeq->GetFieldHandle());
-+        }
-+
-+        return false;
-+    };
-+
-+    // A tree whose liberal and conservative VNs agree does not depend on anything another thread can change.
-+    if (vnsAgree(tree))
++    if (loadVN != nullptr)
 +    {
-+        return LoadedLocalKind::None;
++        *loadVN = ValueNumStore::NoVN;
 +    }
 +
-+    // Look for local reads below the tree, noting whether they are inside an exempt typed heap load, and skipping
-+    // subtrees whose VNs agree. Give up (and be conservative) on unusually large trees.
-+    struct Item
++    if (vnsAgree(tree))
 +    {
-+        GenTree* node;
-+        bool     underExemptLoad;
-+    };
++        return false;
++    }
 +
-+    const unsigned   budget     = 64;
-+    unsigned         visited    = 0;
-+    bool             sawExempt  = false;
-+    ArrayStack<Item> stack(getAllocator(CMK_Generic));
-+    stack.Push({tree, false});
++    ValueNum load = ValueNumStore::NoVN;
++
++    // Look for a local read below the tree, skipping subtrees whose VNs agree. Give up (and be conservative) on
++    // unusually large trees.
++    const unsigned       budget  = 64;
++    unsigned             visited = 0;
++    ArrayStack<GenTree*> stack(getAllocator(CMK_Generic));
++    stack.Push(tree);
 +
 +    while (!stack.Empty())
 +    {
-+        Item const item = stack.Pop();
++        GenTree* const node = stack.Pop();
 +
 +        if (++visited > budget)
 +        {
-+            return LoadedLocalKind::Direct;
++            return true;
 +        }
-+
-+        GenTree* const node = item.node;
 +
 +        if (node->OperIs(GT_LCL_VAR, GT_LCL_FLD))
 +        {
 +            if (!vnsAgree(node))
 +            {
-+                if (!item.underExemptLoad)
++                ValueNum const lclVN = node->gtVNPair.GetConservative();
++                if ((loadVN == nullptr) || (lclVN == ValueNumStore::NoVN) ||
++                    ((load != ValueNumStore::NoVN) && (load != lclVN)))
 +                {
-+                    return LoadedLocalKind::Direct;
++                    return true;
 +                }
-+                sawExempt = true;
++                load = lclVN;
 +            }
 +            continue;
 +        }
@@ -495,195 +439,25 @@ index 8250d119a4e..8a85af17fa0 100644
 +            continue;
 +        }
 +
-+        bool const underExemptLoad = item.underExemptLoad || isExemptTypedHeapLoad(node);
-+        node->VisitOperands([&stack, underExemptLoad](GenTree* op) {
-+            stack.Push({op, underExemptLoad});
++        node->VisitOperands([&stack](GenTree* op) {
++            stack.Push(op);
 +            return GenTree::VisitResult::Continue;
 +        });
 +    }
 +
-+    return sawExempt ? LoadedLocalKind::Exempt : LoadedLocalKind::None;
-+}
-+
-+//---------------------------------------------------------------------------
-+// optReadsLoadedLocal: Check whether a tree reads a local holding a racy load,
-+//   directly or inside an exempt typed heap load (see optLoadedLocalKind).
-+//
-+// Notes:
-+//    Used where two trees are related through one VN kind for both (RBO): they
-+//    may use liberal VNs only if neither reads such a local at all.
-+//
-+bool Compiler::optReadsLoadedLocal(GenTree* tree)
-+{
-+    return optLoadedLocalKind(tree) != LoadedLocalKind::None;
-+}
-+
-+//---------------------------------------------------------------------------
-+// optIsObjectSizeField: Check whether an instance field states the extent of
-+//   its own object (String._stringLength, RawArrayData.Length).
-+//
-+// Arguments:
-+//    fld - The field
-+//
-+bool Compiler::optIsObjectSizeField(CORINFO_FIELD_HANDLE fld)
-+{
-+    if (optObjectSizeFields == nullptr)
++    if (load == ValueNumStore::NoVN)
 +    {
-+        optObjectSizeFields = new (getAllocator(CMK_Generic)) FieldHandleToBoolMap(getAllocator(CMK_Generic));
-+    }
-+
-+    bool isSizeField;
-+    if (optObjectSizeFields->Lookup(fld, &isSizeField))
-+    {
-+        return isSizeField;
-+    }
-+
-+    CORINFO_CLASS_HANDLE const cls = info.compCompHnd->getFieldClass(fld);
-+    if (cls == impGetStringClass())
-+    {
-+        isSizeField = (info.compCompHnd->getFieldOffset(fld) == OFFSETOF__CORINFO_String__stringLen);
-+    }
-+    else
-+    {
-+        const char* nameSpace = nullptr;
-+        const char* name      = info.compCompHnd->getClassNameFromMetadata(cls, &nameSpace);
-+        isSizeField           = (name != nullptr) && (nameSpace != nullptr) && (strcmp(name, "RawArrayData") == 0) &&
-+                      (strcmp(nameSpace, "System.Runtime.CompilerServices") == 0);
-+    }
-+
-+    optObjectSizeFields->Set(fld, isSizeField);
-+    return isSizeField;
-+}
-+
-+//---------------------------------------------------------------------------
-+// optCSE_PinCovariantStoreOperands: Find the operands of array stores whose
-+//   covariance check was omitted, which CSE must not take from another load.
-+//
-+// Notes:
-+//    A store of an object reference into an element of an array of references
-+//    is done in place, rather than through CORINFO_HELP_ARRADDR_ST, only when
-+//    gtCanSkipCovariantStoreCheck found the check unnecessary. One of its reasons,
-+//    arr[i] = arr[j] on one array local, is a fact about object identity: the
-+//    value is an element of the very array it is stored into, so its type fits.
-+//    That stays true only while the value and the address both come from that
-+//    one array object. CSE keyed on liberal VNs can break it: a liberal VN does
-+//    not tell apart two loads of a field another thread writes, and the heap's
-+//    liberal VNs forward a value stored through one load to a load through
-+//    another, or through an array local with the same liberal VN. Replacing the
-+//    loaded value (or its address) by one read from another array, or the store's
-+//    address by one into another array, stores an object into an array whose
-+//    element type it may not have, e.g. a non-string into a string[].
-+//
-+//    The other reasons (a null value, an exactly known object[], a sealed element
-+//    type) are about types, which another load of the same location shares; but
-+//    the stores cannot be told apart after import, so all such stores are pinned.
-+//
-+//    Pinned are every node of the store's address and of its value, and, when the
-+//    value is a local (the importer spills the loaded value to a temp to keep the
-+//    order of exceptions), every node of the values stored to that local, again
-+//    following locals. Pinned trees are keyed on their conservative VN, so they
-+//    only match trees over the same loads, and never a tree keyed on a liberal VN
-+//    that happens to be the same.
-+//
-+void Compiler::optCSE_PinCovariantStoreOperands()
-+{
-+    optCSEpinnedNodes = nullptr;
-+
-+    auto pinTree = [this](GenTree* tree) {
-+        if (optCSEpinnedNodes == nullptr)
-+        {
-+            optCSEpinnedNodes = new (getAllocator(CMK_CSE)) NodeToUnsignedMap(getAllocator(CMK_CSE));
-+        }
-+
-+        ArrayStack<GenTree*> stack(getAllocator(CMK_CSE));
-+        stack.Push(tree);
-+        while (!stack.Empty())
-+        {
-+            GenTree* const node = stack.Pop();
-+            optCSEpinnedNodes->Set(node, 1, NodeToUnsignedMap::Overwrite);
-+            node->VisitOperands([&stack](GenTree* op) {
-+                stack.Push(op);
-+                return GenTree::VisitResult::Continue;
-+            });
-+        }
-+    };
-+
-+    // Locals whose stored values feed a pinned store.
-+    jitstd::vector<bool> pinnedLocals(lvaCount, false, getAllocator(CMK_CSE));
-+    bool                 anyPinnedLocal = false;
-+
-+    auto noteValueLocal = [&](GenTree* value) {
-+        GenTree* const effective = value->gtEffectiveVal();
-+        if (effective->OperIs(GT_LCL_VAR) && !pinnedLocals[effective->AsLclVar()->GetLclNum()])
-+        {
-+            pinnedLocals[effective->AsLclVar()->GetLclNum()] = true;
-+            anyPinnedLocal                                     = true;
-+            return true;
-+        }
 +        return false;
-+    };
-+
-+    for (BasicBlock* const block : Blocks())
-+    {
-+        for (Statement* const stmt : block->NonPhiStatements())
-+        {
-+            for (GenTree* const node : stmt->TreeList())
-+            {
-+                if (!node->OperIs(GT_STOREIND) || !node->TypeIs(TYP_REF))
-+                {
-+                    continue;
-+                }
-+
-+                GenTreeArrAddr* arrAddr = nullptr;
-+                if (!node->AsIndir()->Addr()->gtEffectiveVal()->IsArrayAddr(&arrAddr) ||
-+                    (arrAddr->GetElemType() != TYP_REF))
-+                {
-+                    continue;
-+                }
-+
-+                pinTree(node->AsIndir()->Addr());
-+                pinTree(node->AsIndir()->Data());
-+                noteValueLocal(node->AsIndir()->Data());
-+            }
-+        }
 +    }
 +
-+    // Pin what is stored to those locals, until no new local is found.
-+    bool changed = anyPinnedLocal;
-+    while (changed)
-+    {
-+        changed = false;
-+        for (BasicBlock* const block : Blocks())
-+        {
-+            for (Statement* const stmt : block->NonPhiStatements())
-+            {
-+                for (GenTree* const node : stmt->TreeList())
-+                {
-+                    if (node->OperIs(GT_STORE_LCL_VAR) && pinnedLocals[node->AsLclVar()->GetLclNum()] &&
-+                        !optCSE_IsPinned(node->AsLclVar()->Data()))
-+                    {
-+                        pinTree(node->AsLclVar()->Data());
-+                        changed |= noteValueLocal(node->AsLclVar()->Data());
-+                    }
-+                }
-+            }
-+        }
-+    }
-+}
-+
-+//---------------------------------------------------------------------------
-+// optCSE_IsPinned: Check whether a tree was pinned by optCSE_PinCovariantStoreOperands.
-+//
-+bool Compiler::optCSE_IsPinned(GenTree* tree)
-+{
-+    unsigned value;
-+    return (optCSEpinnedNodes != nullptr) && optCSEpinnedNodes->Lookup(tree, &value);
++    *loadVN = load;
++    return true;
 +}
 +
  //---------------------------------------------------------------------------
  // optValnumCSE_Index:
  //               - Returns the CSE index to use for this tree,
-@@ -523,9 +848,24 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -523,9 +649,19 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
      const bool enableSharedConstCSE = optSharedConstantCSEEnabled();
      bool       isSharedConst        = false;
  
@@ -691,27 +465,22 @@ index 8250d119a4e..8a85af17fa0 100644
 -    ValueNum vnLib     = tree->GetVN(VNK_Liberal);
 -    ValueNum vnLibNorm = vnStore->VNNormalValue(vnLib);
 +    // We use the liberal Value numbers when building the set of CSE, except for
-+    // trees that read a local holding a racy load (see optLoadedLocalKind).
++    // trees that read a local holding a racy load (see optReadsLoadedLocal).
 +    // Replacing such a tree by the value of a tree over a different load would
 +    // let some uses of the local see one object and others another, e.g. the
-+    // length in a bounds check and the array in the access it guards. Trees that
-+    // read such locals only through exempt typed heap loads keep their liberal VN
-+    // but are keyed in a space of their own, so they only ever match each other.
-+    // The value and the address of an array store whose covariance check was
-+    // omitted are always keyed on their conservative VN (see
-+    // optCSE_PinCovariantStoreOperands).
-+    const bool            isPinned = optCSE_IsPinned(tree) && !tree->OperIsConst();
-+    const LoadedLocalKind loadedKind =
-+        isPinned ? LoadedLocalKind::Direct : optLoadedLocalKind(tree);
-+    const ValueNumKind vnKind            = (loadedKind == LoadedLocalKind::Direct) ? VNK_Conservative : VNK_Liberal;
-+    const bool         isConservativeKey = (vnKind == VNK_Conservative);
-+    const bool         isExemptKey       = (loadedKind == LoadedLocalKind::Exempt);
++    // length in a bounds check and the array in the access it guards. Trees
++    // whose such locals all hold one load keep a liberal key, but only match
++    // trees over that same load.
++    ValueNum           loadVN            = ValueNumStore::NoVN;
++    const bool         readsLoadedLocal  = optReadsLoadedLocal(tree, &loadVN);
++    const bool         isConservativeKey = readsLoadedLocal && (loadVN == ValueNumStore::NoVN);
++    const ValueNumKind vnKind            = isConservativeKey ? VNK_Conservative : VNK_Liberal;
 +    ValueNum           vn                = tree->GetVN(vnKind);
 +    ValueNum           vnNorm            = vnStore->VNNormalValue(vn);
  
      // We use the normal value number because we want the CSE candidate to
      // represent all expressions that produce the same normal value number.
-@@ -543,7 +883,7 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -543,7 +679,7 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
      // set of exceptions for the CSE uses.
      //
  
@@ -720,7 +489,7 @@ index 8250d119a4e..8a85af17fa0 100644
      //
      // The only exception to using the normal value is for the GT_COMMA nodes.
      // Here we check to see if we have a GT_COMMA with a different value number
-@@ -561,32 +901,33 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -561,32 +697,33 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
      if (tree->OperIs(GT_COMMA) && !varTypeIsStruct(tree))
      {
          // op2 is the value produced by a GT_COMMA
@@ -761,7 +530,7 @@ index 8250d119a4e..8a85af17fa0 100644
  
          // We don't share small offset constants when they require a reloc
          // Also, we don't share non-null const gc handles
-@@ -600,19 +941,19 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -600,19 +737,19 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
              //
              // This is the only case where the hash key is not a ValueNumber
              //
@@ -785,17 +554,17 @@ index 8250d119a4e..8a85af17fa0 100644
      }
  
      // Make sure that the result of Is_Shared_Const_CSE(key) matches isSharedConst.
-@@ -631,7 +972,8 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -631,7 +768,8 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
  
      for (hashDsc = optCSEhash[hval]; hashDsc; hashDsc = hashDsc->csdNextInBucket)
      {
 -        if (hashDsc->csdHashKey != key)
 +        if ((hashDsc->csdHashKey != key) || (hashDsc->csdIsConservativeKey != isConservativeKey) ||
-+            (hashDsc->csdIsExemptKey != isExemptKey))
++            (hashDsc->csdLoadVN != loadVN))
          {
              continue;
          }
-@@ -664,6 +1006,7 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -664,6 +802,7 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
              {
                  GenTree* prevTree  = hashDsc->csdTreeList.tslTree;
                  ValueNum prevVnLib = prevTree->GetVN(VNK_Liberal);
@@ -803,7 +572,7 @@ index 8250d119a4e..8a85af17fa0 100644
                  if (prevVnLib != vnLib)
                  {
                      ValueNum prevExceptionSet = vnStore->VNExceptionSet(prevVnLib);
-@@ -752,18 +1095,20 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -752,18 +891,20 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
              ++optCSEhashCount;
              hashDsc = new (this, CMK_CSE) CSEdsc;
  
@@ -825,7 +594,7 @@ index 8250d119a4e..8a85af17fa0 100644
 +            hashDsc->csdIndex             = 0;
 +            hashDsc->csdIsSharedConst     = false;
 +            hashDsc->csdIsConservativeKey = isConservativeKey;
-+            hashDsc->csdIsExemptKey       = isExemptKey;
++            hashDsc->csdLoadVN            = loadVN;
 +            hashDsc->csdLiveAcrossCall    = false;
 +            hashDsc->csdDefCount          = 0;
 +            hashDsc->csdUseCount          = 0;
@@ -836,7 +605,7 @@ index 8250d119a4e..8a85af17fa0 100644
  
              hashDsc->csdTreeList.tslTree  = tree;
              hashDsc->csdTreeList.tslStmt  = stmt;
-@@ -823,6 +1168,14 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -823,6 +964,14 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
              if (!Compiler::Is_Shared_Const_CSE(key))
              {
                  vnPrint((unsigned)key, 0);
@@ -844,23 +613,14 @@ index 8250d119a4e..8a85af17fa0 100644
 +                {
 +                    printf(" (conservative)");
 +                }
-+                if (isExemptKey)
++                else if (loadVN != ValueNumStore::NoVN)
 +                {
-+                    printf(" (exempt)");
++                    printf(" (over one racy load)");
 +                }
              }
              else
              {
-@@ -850,6 +1203,8 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
- //
- bool Compiler::optValnumCSE_Locate(CSE_HeuristicCommon* heuristic)
- {
-+    optCSE_PinCovariantStoreOperands();
-+
-     for (BasicBlock* const block : Blocks())
-     {
-         /* Make the block publicly available */
-@@ -4902,8 +5257,11 @@ void CSE_HeuristicCommon::PerformCSE(CSE_Candidate* successfulCandidate)
+@@ -4902,8 +5051,11 @@ void CSE_HeuristicCommon::PerformCSE(CSE_Candidate* successfulCandidate)
          // Ignore this node if the gtCSEnum value has been cleared
          if (IS_CSE_INDEX(lst->tslTree->gtCSEnum))
          {
@@ -875,27 +635,160 @@ index 8250d119a4e..8a85af17fa0 100644
              ssize_t curConstValue = isSharedConst ? m_compiler->vnStore->CoercedConstantValue<ssize_t>(currVN) : 0;
  
 diff --git a/src/coreclr/jit/optcse.h b/src/coreclr/jit/optcse.h
-index 4dd088afb78..2e08915b220 100644
+index 4dd088afb78..61f8dfebfcb 100644
 --- a/src/coreclr/jit/optcse.h
 +++ b/src/coreclr/jit/optcse.h
-@@ -404,6 +404,12 @@ struct CSEdsc
+@@ -404,6 +404,13 @@ struct CSEdsc
      // true if this CSE is a shared const
      bool csdIsSharedConst;
  
-+    // true if csdHashKey is a conservative VN (see optLoadedLocalKind)
++    // true if csdHashKey is a conservative VN (see optReadsLoadedLocal)
 +    bool csdIsConservativeKey;
 +
-+    // true if csdHashKey is in the space of trees that read racy locals only through exempt typed heap loads
-+    bool csdIsExemptKey;
++    // when not NoVN, csdHashKey is a liberal VN of trees whose locals holding a racy load all hold
++    // the load with this conservative VN (see optReadsLoadedLocal)
++    ValueNum csdLoadVN;
 +
      // true if this CSE is live across a call
      bool csdLiveAcrossCall;
  
 diff --git a/src/coreclr/jit/valuenum.cpp b/src/coreclr/jit/valuenum.cpp
-index 6bc1336ee93..9da244e5724 100644
+index 6bc1336ee93..d51c9b47e33 100644
 --- a/src/coreclr/jit/valuenum.cpp
 +++ b/src/coreclr/jit/valuenum.cpp
-@@ -6620,21 +6620,21 @@ FieldSeq* ValueNumStore::FieldSeqVNToFieldSeq(ValueNum vn)
+@@ -3269,17 +3269,21 @@ ValueNum ValueNumStore::VNForMapPhysicalStore(ValueNum map, unsigned offset, uns
+ // Arguments:
+ //    vnk   - Value number kind (see "VNForMapSelectWork" notes)
+ //    type  - The type to select
+-//    map   - Map value number
+-//    index - Index value number
++//    map           - Map value number
++//    index         - Index value number
++//    forwardStores - If false, a store to "index" that the selection reaches does not give its value:
++//                    the result is then the selection from that store, a VN of its own. Used for loads
++//                    from the GC heap, whose locations another thread may store to.
+ //
+ // Return Value:
+ //    Value number corresponding to "map[index]".
+ //
+-ValueNum ValueNumStore::VNForMapSelect(ValueNumKind vnk, var_types type, ValueNum map, ValueNum index)
++ValueNum ValueNumStore::VNForMapSelect(
++    ValueNumKind vnk, var_types type, ValueNum map, ValueNum index, bool forwardStores)
+ {
+     assert(MapIsPrecise(map));
+ 
+-    ValueNum result = VNForMapSelectInner(vnk, type, map, index);
++    ValueNum result = VNForMapSelectInner(vnk, type, map, index, forwardStores);
+ 
+     JITDUMP("    VNForMapSelect(" FMT_VN ", " FMT_VN "):%s returns ", map, index, VNMapTypeName(type));
+     JITDUMPEXEC(m_compiler->vnPrint(result, 1));
+@@ -3410,12 +3414,14 @@ ValueNum ValueNumStore::VNPhiDefToVN(const VNPhiDef& phiDef, unsigned ssaArgNum)
+ // Return Value:
+ //    Value number for the result of the evaluation.
+ //
+-ValueNum ValueNumStore::VNForMapSelectInner(ValueNumKind vnk, var_types type, ValueNum map, ValueNum index)
++ValueNum ValueNumStore::VNForMapSelectInner(
++    ValueNumKind vnk, var_types type, ValueNum map, ValueNum index, bool forwardStores)
+ {
+     int              budget          = m_mapSelectBudget;
+     bool             usedRecursiveVN = false;
+     SmallValueNumSet memoryDependencies;
+-    ValueNum         result = VNForMapSelectWork(vnk, type, map, index, &budget, &usedRecursiveVN, memoryDependencies);
++    ValueNum         result =
++        VNForMapSelectWork(vnk, type, map, index, &budget, &usedRecursiveVN, memoryDependencies, forwardStores);
+ 
+     // The remaining budget should always be between [0..m_mapSelectBudget]
+     assert((budget >= 0) && (budget <= m_mapSelectBudget));
+@@ -3513,7 +3519,8 @@ ValueNum ValueNumStore::VNForMapSelectWork(ValueNumKind      vnk,
+                                            ValueNum          index,
+                                            int*              pBudget,
+                                            bool*             pUsedRecursiveVN,
+-                                           SmallValueNumSet& memoryDependencies)
++                                           SmallValueNumSet& memoryDependencies,
++                                           bool              forwardStores)
+ {
+ TailCall:
+     // This label allows us to directly implement a tail call by setting up the arguments, and doing a goto to here.
+@@ -3538,7 +3545,11 @@ TailCall:
+     MapSelectWorkCacheEntry entry;
+ 
+     VNDefFuncApp<2> fstruct(VNF_MapSelect, map, index);
+-    if (GetMapSelectWorkCache()->Lookup(fstruct, &entry))
++
++    // Selections that must not forward stored values are cached apart from those that may (VNF_MapStore is
++    // never otherwise used as a key of this cache).
++    VNDefFuncApp<2> cacheKey(forwardStores ? VNF_MapSelect : VNF_MapStore, map, index);
++    if (GetMapSelectWorkCache()->Lookup(cacheKey, &entry))
+     {
+         entry.GetMemoryDependencies(m_compiler, memoryDependencies);
+         return entry.Result;
+@@ -3562,7 +3573,7 @@ TailCall:
+         // the IR may "evaluate" to this same VNForExpr, so it is not "unique" in the sense
+         // that permits the BasicBlock attribution.
+         entry.Result = VNForExpr(nullptr, type);
+-        GetMapSelectWorkCache()->Set(fstruct, entry);
++        GetMapSelectWorkCache()->Set(cacheKey, entry);
+         return entry.Result;
+     }
+ 
+@@ -3580,8 +3591,15 @@ TailCall:
+             {
+                 assert(MapIsPrecise(map));
+ 
+-                // select(store(m, i, v), i) == v
+-                if (funcApp.GetArg(1) == index)
++                // select(store(m, i, v), i) == v, unless stores must not be forwarded: then the result is the
++                // selection from the store itself, which is the same for every load that reaches this store
++                // but never the stored value.
++                if ((funcApp.GetArg(1) == index) && !forwardStores)
++                {
++                    recMemoryDependencies.Add(m_compiler, map);
++                    break;
++                }
++                else if (funcApp.GetArg(1) == index)
+                 {
+ #if FEATURE_VN_TRACE_APPLY_SELECTORS
+                     JITDUMP("      AX1: select([" FMT_VN "]store(" FMT_VN ", " FMT_VN ", " FMT_VN "), " FMT_VN
+@@ -3752,7 +3770,8 @@ TailCall:
+ 
+                 bool     usedRecursiveVN = false;
+                 ValueNum curResult =
+-                    VNForMapSelectWork(vnk, type, phiArgVN, index, pBudget, &usedRecursiveVN, recMemoryDependencies);
++                    VNForMapSelectWork(vnk, type, phiArgVN, index, pBudget, &usedRecursiveVN, recMemoryDependencies,
++                                       forwardStores);
+ 
+                 *pUsedRecursiveVN |= usedRecursiveVN;
+                 if (sameSelResult == ValueNumStore::RecursiveVN)
+@@ -3787,8 +3806,8 @@ TailCall:
+                     // result in the leaf. In that case it is ok to overwrite
+                     // it here.
+                     MapSelectWorkCache* cache = GetMapSelectWorkCache();
+-                    assert(!cache->Lookup(fstruct) || ((*cache)[fstruct].Result == sameSelResult));
+-                    cache->Set(fstruct, entry, MapSelectWorkCache::Overwrite);
++                    assert(!cache->Lookup(cacheKey) || ((*cache)[cacheKey].Result == sameSelResult));
++                    cache->Set(cacheKey, entry, MapSelectWorkCache::Overwrite);
+                 }
+ 
+                 recMemoryDependencies.ForEach([this, &memoryDependencies](ValueNum vn) {
+@@ -3803,7 +3822,7 @@ TailCall:
+     }
+ 
+     // We may have run out of budget and already assigned a result
+-    if (!GetMapSelectWorkCache()->Lookup(fstruct, &entry))
++    if (!GetMapSelectWorkCache()->Lookup(cacheKey, &entry))
+     {
+         // Otherwise, assign a new VN for the function application.
+         Chunk* const          c                 = GetAllocChunk(type, CEA_Func2);
+@@ -3816,7 +3835,7 @@ TailCall:
+         entry.Result = c->m_baseVN + offsetWithinChunk;
+         entry.SetMemoryDependencies(m_compiler, recMemoryDependencies);
+ 
+-        GetMapSelectWorkCache()->Set(fstruct, entry);
++        GetMapSelectWorkCache()->Set(cacheKey, entry);
+     }
+ 
+     recMemoryDependencies.ForEach([this, &memoryDependencies](ValueNum vn) {
+@@ -6620,21 +6639,21 @@ FieldSeq* ValueNumStore::FieldSeqVNToFieldSeq(ValueNum vn)
      return reinterpret_cast<FieldSeq*>(ConstantValue<ssize_t>(vn));
  }
  
@@ -921,7 +814,51 @@ index 6bc1336ee93..9da244e5724 100644
      assert(VNIsValid(opAvnWx));
      ValueNum opAvn;
      ValueNum opAvnx;
-@@ -13715,19 +13715,37 @@ void Compiler::fgValueNumberTree(GenTree* tree)
+@@ -6822,7 +6841,12 @@ void Compiler::fgValueNumberArrayElemLoad(GenTree* loadTree, VNFuncApp* addrFunc
+     ValueNum hAtArrTypeAtArr = vnStore->VNForMapSelect(VNK_Liberal, TYP_MEM, hAtArrType, arrVN);
+     JITDUMP("  GcHeap[elemTypeEq][array: " FMT_VN "] is " FMT_VN "\n", arrVN, hAtArrTypeAtArr);
+ 
+-    ValueNum wholeElem = vnStore->VNForMapSelect(VNK_Liberal, elemType, hAtArrTypeAtArr, inxVN);
++    // Another thread may store to the element of a heap array between this thread's store and this load, so the
++    // load is not given the value this thread stored (see fgValueNumberFieldLoad). An array allocated on the
++    // stack cannot be reached by another thread.
++    VNFuncApp localArrFn;
++    bool const forwardStores = vnStore->IsVNNewLocalArr(arrVN, &localArrFn);
++    ValueNum   wholeElem = vnStore->VNForMapSelect(VNK_Liberal, elemType, hAtArrTypeAtArr, inxVN, forwardStores);
+     JITDUMP("  GcHeap[elemTypeEq][array][index: " FMT_VN "] is " FMT_VN "\n", inxVN, wholeElem);
+ 
+     ValueSize elemSize = (elemType == TYP_STRUCT) ? ValueSize(info.compCompHnd->getClassSize(elemTypeEq))
+@@ -6956,7 +6980,14 @@ void Compiler::fgValueNumberFieldLoad(GenTree* loadTree, GenTree* baseAddr, Fiel
+         fieldValueSelectorVN = fieldSelectorVN;
+     }
+ 
+-    ValueNum fieldValueVN = vnStore->VNForMapSelect(VNK_Liberal, fieldType, fieldMapVN, fieldValueSelectorVN);
++    // The load is not given the value this thread last stored to the field: another thread may store to it in
++    // between, so that value is not what the load reads. Two loads of the field with no store to it in between
++    // still get the same liberal VN, but a load never gets the VN of a value that cannot change (a parameter, a
++    // new object, a constant), nor that of a load of another location the value was also stored to. Trees that
++    // perform the load could otherwise be treated as equal to trees over that value, and what an optimization
++    // proves about one (a type, a length, a bounds check) be applied to the other.
++    ValueNum fieldValueVN = vnStore->VNForMapSelect(VNK_Liberal, fieldType, fieldMapVN, fieldValueSelectorVN,
++                                                    /* forwardStores */ false);
+ 
+     // Finally, account for the struct fields and type mismatches.
+     var_types loadType = loadTree->TypeGet();
+@@ -13332,6 +13363,13 @@ bool Compiler::fgValueNumberConstLoad(GenTreeIndir* tree)
+         return false;
+     }
+ 
++    // The address must be the same for both kinds: a liberal address alone may come from a racy load (a local
++    // holding a load of a field the literal was stored to), and the folded char is given to both kinds.
++    if (!vnStore->VNPNormalPair(tree->gtGetOp1()->gtVNPair).BothEqual())
++    {
++        return false;
++    }
++
+     ValueNum  addrVN = tree->gtGetOp1()->gtVNPair.GetLiberal();
+     VNFuncApp funcApp;
+     if (!vnStore->GetVNFunc(addrVN, &funcApp))
+@@ -13715,19 +13753,37 @@ void Compiler::fgValueNumberTree(GenTree* tree)
                      vnStore->VNPUnpackExc(tree->AsOp()->gtOp2->gtVNPair, &op2vnp, &op2Xvnp);
                      ValueNumPair excSetPair = vnStore->VNPExcSetUnion(op1Xvnp, op2Xvnp);
  
@@ -964,7 +901,7 @@ index 6bc1336ee93..9da244e5724 100644
                      }
                      else
                      {
-@@ -14135,11 +14153,19 @@ void Compiler::fgValueNumberIntrinsic(GenTree* tree)
+@@ -14135,11 +14191,19 @@ void Compiler::fgValueNumberIntrinsic(GenTree* tree)
  // Arguments:
  //    arrAddr - The GT_ARR_ADDR tree to number
  //
@@ -985,7 +922,7 @@ index 6bc1336ee93..9da244e5724 100644
  
      if (arr == nullptr)
      {
-@@ -14160,8 +14186,27 @@ void Compiler::fgValueNumberArrIndexAddr(GenTreeArrAddr* arrAddr)
+@@ -14160,8 +14224,27 @@ void Compiler::fgValueNumberArrIndexAddr(GenTreeArrAddr* arrAddr)
      inxVN             = vnStore->VNNormalValue(inxVN);
      ValueNum offsetVN = vnStore->VNForIntPtrCon(0);
  
@@ -1016,10 +953,34 @@ index 6bc1336ee93..9da244e5724 100644
  }
  
 diff --git a/src/coreclr/jit/valuenum.h b/src/coreclr/jit/valuenum.h
-index f49d2d263bd..4199f6b3af1 100644
+index f49d2d263bd..c4a6a8996fc 100644
 --- a/src/coreclr/jit/valuenum.h
 +++ b/src/coreclr/jit/valuenum.h
-@@ -1117,9 +1117,9 @@ public:
+@@ -931,11 +931,11 @@ public:
+ 
+     ValueNum VNForCast(VNFunc func, ValueNum castToVN, ValueNum objVN);
+ 
+-    ValueNum VNForMapSelect(ValueNumKind vnk, var_types type, ValueNum map, ValueNum index);
++    ValueNum VNForMapSelect(ValueNumKind vnk, var_types type, ValueNum map, ValueNum index, bool forwardStores = true);
+ 
+     ValueNum VNForMapPhysicalSelect(ValueNumKind vnk, var_types type, ValueNum map, unsigned offset, unsigned size);
+ 
+-    ValueNum VNForMapSelectInner(ValueNumKind vnk, var_types type, ValueNum map, ValueNum index);
++    ValueNum VNForMapSelectInner(ValueNumKind vnk, var_types type, ValueNum map, ValueNum index, bool forwardStores = true);
+ 
+     // A method that does the work for VNForMapSelect and may call itself recursively.
+     ValueNum VNForMapSelectWork(ValueNumKind            vnk,
+@@ -944,7 +944,8 @@ public:
+                                 ValueNum                index,
+                                 int*                    pBudget,
+                                 bool*                   pUsedRecursiveVN,
+-                                class SmallValueNumSet& loopMemoryDependencies);
++                                class SmallValueNumSet& loopMemoryDependencies,
++                                bool                    forwardStores);
+ 
+     // A specialized version of VNForFunc that is used for VNF_MapStore and provides some logging when verbose is set
+     ValueNum VNForMapStore(ValueNum map, ValueNum index, ValueNum value);
+@@ -1117,9 +1118,9 @@ public:
  
      FieldSeq* FieldSeqVNToFieldSeq(ValueNum vn);
  
@@ -1673,6 +1634,194 @@ new file mode 100644
 index 00000000000..0f35c3ab58b
 --- /dev/null
 +++ b/src/tests/JIT/Regression/JitBlue/RacySpanAddressCse/RacySpanAddressCse.csproj
+@@ -0,0 +1,13 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <Optimize>True</Optimize>
++    <!-- Needed for CLRTestEnvironmentVariable -->
++    <RequiresProcessIsolation>true</RequiresProcessIsolation>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="$(MSBuildProjectName).cs" />
++
++    <!-- Optimize the racing methods on their first call -->
++    <CLRTestEnvironmentVariable Include="DOTNET_TieredCompilation" Value="0" />
++  </ItemGroup>
++</Project>
+diff --git a/src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.cs b/src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.cs
+new file mode 100644
+index 00000000000..4277e922ac0
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.cs
+@@ -0,0 +1,163 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// Value numbering used to give a load of a heap location the value number of the value this
++// thread last stored there. Another thread may store to the location in between, so the load
++// can return something else, but optimizations treated it as that value:
++// - after h.A = x, a type test on the reload h.A decided the covariance check of a Span over x
++//   (redundant branch elimination folded it), and a plain object went into a string[];
++// - after t.F = arr and t.G = arr, the loads of t.F (an object field) and t.G (an int[] field)
++//   were one value, so the int[] local got whatever another thread stored to t.F.
++//
++// Detection reads the suspect slot as object and compares its type in a method that is not
++// inlined, or compares an int read inside the other array with a sentinel. A non-string put in
++// a string[] is cleared right away. Nothing is written outside an array.
++
++namespace RacyStoreForwarding;
++
++using System;
++using System.Runtime.CompilerServices;
++using System.Threading;
++using Xunit;
++
++public sealed class Holder
++{
++    public object[] A;
++}
++
++public sealed class TwoFields
++{
++    public object F;
++    public int[] G;
++}
++
++public class RacyStoreForwarding
++{
++    private const long Sentinel = 0x5A5A5A5A5A5A5A5A;
++
++    private static volatile bool s_stop;
++    private static volatile string s_failure;
++    private static object s_sink;
++
++    // x is a string[] passed as object[]: the Span over it must throw unless x really is an object[].
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void TypeTestOnReload(Holder h, object[] x)
++    {
++        h.A = x;
++        if (h.A.GetType() == typeof(object[]))
++        {
++            Span<object> s = x;
++            s[0] = new object();
++        }
++    }
++
++    // g must be the int[] stored to t.G, whatever another thread stores to t.F.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static int TwoFieldsOneValue(TwoFields t, int[] arr, int i)
++    {
++        t.F = arr;
++        t.G = arr;
++        object o = t.F;
++        int[] g = t.G;
++        s_sink = o;
++        return g[i];
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static bool IsNonString(object o) => (o != null) && (o.GetType() != typeof(string));
++
++    private static void Fail(string what)
++    {
++        s_failure = what;
++        s_stop = true;
++    }
++
++    private static void TypeTestVictim(Holder h, string[] strings)
++    {
++        while (!s_stop)
++        {
++            try
++            {
++                TypeTestOnReload(h, strings);
++            }
++            catch (ArrayTypeMismatchException)
++            {
++                // The Span over the string[] was refused.
++            }
++
++            if (IsNonString(strings[0]))
++            {
++                strings[0] = null;
++                Fail("a plain object was stored into a string[]");
++            }
++        }
++    }
++
++    private static void TypeTestSwapper(Holder h)
++    {
++        object[] objects = new object[2];
++        while (!s_stop)
++        {
++            h.A = objects;
++        }
++    }
++
++    private static void TwoFieldsVictim(TwoFields t)
++    {
++        int[] arr = new int[4];
++        while (!s_stop)
++        {
++            if (TwoFieldsOneValue(t, arr, 1) != 0)
++            {
++                Fail("an int[] local read another object");
++            }
++        }
++    }
++
++    private static void TwoFieldsSwapper(TwoFields t)
++    {
++        long[] other = new long[] { Sentinel, Sentinel, Sentinel, Sentinel };
++        while (!s_stop)
++        {
++            t.F = other;
++        }
++    }
++
++    [Fact]
++    public static int TestEntryPoint()
++    {
++        if (Environment.ProcessorCount < 2)
++        {
++            return 100;
++        }
++
++        var h = new Holder();
++        var strings = new string[] { "s0", "s1" };
++        var t = new TwoFields();
++        var threads = new Thread[]
++        {
++            new Thread(() => TypeTestVictim(h, strings)),
++            new Thread(() => TypeTestSwapper(h)),
++            new Thread(() => TwoFieldsVictim(t)),
++            new Thread(() => TwoFieldsSwapper(t)),
++        };
++
++        foreach (Thread thread in threads)
++            thread.Start();
++
++        // Without the fix this fails within milliseconds.
++        Thread.Sleep(2000);
++        s_stop = true;
++
++        foreach (Thread thread in threads)
++            thread.Join();
++
++        if (s_failure != null)
++        {
++            Console.WriteLine(s_failure);
++            return 101;
++        }
++
++        return 100;
++    }
++}
+diff --git a/src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.csproj b/src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.csproj
+new file mode 100644
+index 00000000000..0f35c3ab58b
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/RacyStoreForwarding/RacyStoreForwarding.csproj
 @@ -0,0 +1,13 @@
 +<Project Sdk="Microsoft.NET.Sdk">
 +  <PropertyGroup>

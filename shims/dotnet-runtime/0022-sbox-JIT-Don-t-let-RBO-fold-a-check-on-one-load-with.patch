@@ -30,20 +30,29 @@ relop matching: dominating-branch inference and jump threading
 (optRedundantDominatingBranch) and relop forward substitution
 (optRedundantRelop). Relops over the same load, and relops whose loads all
 happen inside them, are still folded as before.
+
+A phi's VNs agree even when an argument is a local holding a load of a
+field (its liberal VN is shared with other loads of the field, its
+conservative VN is its own), so a relop over the phi counts as reading
+no racy local and is related through liberal VNs. Jump threading then
+substituted each argument's liberal VN into the relop and related it to
+facts about whatever other load shares that VN. optJumpThreadPhi does not
+substitute an argument whose two VNs differ when it works with liberal
+VNs; that predecessor is left ambiguous.
 ---
  src/coreclr/jit/compiler.h                    |   2 +-
- src/coreclr/jit/redundantbranchopts.cpp       |  89 ++++++++-----
+ src/coreclr/jit/redundantbranchopts.cpp       |  98 +++++++++-----
  .../JitBlue/RacyRelopRbo/RacyRelopRbo.cs      | 122 ++++++++++++++++++
  .../JitBlue/RacyRelopRbo/RacyRelopRbo.csproj  |  13 ++
- 4 files changed, 190 insertions(+), 36 deletions(-)
+ 4 files changed, 199 insertions(+), 36 deletions(-)
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.cs
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.csproj
 
 diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
-index 347dbe1c82b..be8795edb73 100644
+index 7c19f22f1ad..1531de8df52 100644
 --- a/src/coreclr/jit/compiler.h
 +++ b/src/coreclr/jit/compiler.h
-@@ -8445,7 +8445,7 @@ public:
+@@ -8428,7 +8428,7 @@ public:
      bool                  optRedundantDominatingBranch(BasicBlock* const block);
      bool                  optRedundantBranch(BasicBlock* const block);
      bool                  optJumpThreadDom(BasicBlock* const block, BasicBlock* const domBlock, bool domIsSameRelop);
@@ -53,7 +62,7 @@ index 347dbe1c82b..be8795edb73 100644
      bool optFindPhiUsesInBlockAndSuccessors(BasicBlock* block, GenTreeLclVar* phiDef, JumpThreadInfo& jti);
      bool optCanRewritePhiUses(JumpThreadInfo& jti);
 diff --git a/src/coreclr/jit/redundantbranchopts.cpp b/src/coreclr/jit/redundantbranchopts.cpp
-index d0bf255aa5d..e552373762b 100644
+index d0bf255aa5d..0087640736a 100644
 --- a/src/coreclr/jit/redundantbranchopts.cpp
 +++ b/src/coreclr/jit/redundantbranchopts.cpp
 @@ -804,6 +804,10 @@ bool Compiler::optRedundantDominatingBranch(BasicBlock* const block)
@@ -203,16 +212,25 @@ index d0bf255aa5d..e552373762b 100644
  {
      // First see if block is eligible for threading.
      //
-@@ -2403,7 +2419,7 @@ bool Compiler::optJumpThreadPhi(BasicBlock* block, GenTree* tree, ValueNum treeN
+@@ -2403,7 +2419,16 @@ bool Compiler::optJumpThreadPhi(BasicBlock* block, GenTree* tree, ValueNum treeN
  
                  if (phiArgNode->gtPredBB == predBlock)
                  {
 -                    ValueNum phiArgVN = phiArgNode->GetVN(VNK_Liberal);
++                    // The phi's own VNs agree even when an argument holds a racy load (a local
++                    // holding a load of a field, see optReadsLoadedLocal), whose liberal VN may
++                    // be that of another load of the field. Substituting it would relate the
++                    // relop to facts about that other load; only its conservative VN may be used.
++                    if ((vnk == VNK_Liberal) && !phiArgNode->gtVNPair.BothEqual())
++                    {
++                        break;
++                    }
++
 +                    ValueNum phiArgVN = phiArgNode->GetVN(vnk);
  
                      // We sometimes see cases where phi args do not have VNs.
                      // (VN works in RPO, so PHIs from back edges won't have VNs.
-@@ -2875,17 +2891,16 @@ bool Compiler::optRedundantRelop(BasicBlock* const block)
+@@ -2875,17 +2900,16 @@ bool Compiler::optRedundantRelop(BasicBlock* const block)
  
      // If relop's value is known, bail.
      //
@@ -234,7 +252,7 @@ index d0bf255aa5d..e552373762b 100644
  
      JITDUMP("\noptRedundantRelop in " FMT_BB "; jump tree is\n", block->bbNum);
      DISPTREE(jumpTree);
-@@ -3007,7 +3022,11 @@ bool Compiler::optRedundantRelop(BasicBlock* const block)
+@@ -3007,7 +3031,11 @@ bool Compiler::optRedundantRelop(BasicBlock* const block)
          // If the normal liberal VN of RHS is the normal liberal VN of the current tree, or is "related",
          // consider forward sub.
          //
@@ -247,7 +265,7 @@ index d0bf255aa5d..e552373762b 100644
          bool                            matched         = false;
          ValueNumStore::VN_RELATION_KIND vnRelationMatch = ValueNumStore::VN_RELATION_KIND::VRK_Same;
  
-@@ -3034,7 +3053,7 @@ bool Compiler::optRedundantRelop(BasicBlock* const block)
+@@ -3034,7 +3062,7 @@ bool Compiler::optRedundantRelop(BasicBlock* const block)
          //
          if (treeExcVN != vnStore->VNForEmptyExcSet())
          {
