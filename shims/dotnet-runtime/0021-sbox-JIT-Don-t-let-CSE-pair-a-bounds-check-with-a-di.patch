@@ -46,37 +46,48 @@ where both stores were checked against the length read by the condition.
 
 Conservative VNs are what tells loads apart, and the other phases that
 reason about bounds (assertion prop, range check, bounds check coalescing,
-copy prop) already use them. Add optReadsLoadedLocal, which says whether a
-tree reads a local whose liberal and conservative VNs differ (a value some
-other tree loaded from memory another thread can write), and make CSE key
-such a candidate on its conservative VN. It is then only merged with trees
-that read the same loads. Liberal keys stay for
-- trees whose loads all happen inside them (ARR_LENGTH(IND(x)), x.f + 1,
-  hoisted copies, ...): replacing one as a whole is a possible outcome of
-  the race;
-- loads of an object field, an array element or a static (non-invariant
-  IND/BLK whose address VN recognizes as such), whatever local the address
-  comes from (n.f, a[i] through an array local): the value is a racy read
-  of a location with a declared type, so replacing it by the value of the
-  same field or element of another load of the reference keeps the
-  program type and memory safe.
-Loads through other pointers are not exempt: e.g. trusted code reading a
-method table's flags through RuntimeHelpers.GetMethodTable(obj) learns
-something about obj, and must not be given another object's flags. Method
-table loads themselves are invariant loads and are keyed conservatively
-like ARR_LENGTH. Conservative and liberal keys are kept apart in the CSE
-hash table.
+copy prop) already use them. CSE now keys a candidate by how it reads
+racy locals, locals whose liberal and conservative VNs differ because
+they hold a value some other tree loaded from memory another thread can
+write (optLoadedLocalKind):
 
-The cost is CSEs between non-load expressions over two different loads of
-the same location, most visibly the length of an array field loaded twice,
-which now stays a second length load (and its bounds check stays).
+- None: the tree reads no racy local (ARR_LENGTH(IND(x)), x.f + 1,
+  hoisted copies, anything over parameters). Replacing it as a whole is a
+  possible outcome of the race. Liberal key, as before.
+- Direct: the tree reads a racy local. Conservative key, so it is only
+  merged with trees that read the same loads.
+- Exempt: the tree reads racy locals only as the address of a typed load
+  of an object field, an array element or a static that is not a
+  reference element and does not state the extent of its own object
+  (n.f, a[i] of a value type). The value is a racy read of a location
+  with a declared type, and the same field or element of another load of
+  the reference keeps the program type and memory safe. Liberal key, in a
+  space of its own (CSEdsc::csdIsExemptKey).
 
-Fixup for "sbox: JIT: Don't let CSE pair a bounds check with a different
-load"; fold it into that commit.
+CSE pairs trees by key, so whatever lets a tree keep a liberal key has to
+hold for every tree it can be paired with. That is why exempt trees have
+their own key space: an exempt tree over a reload must not become the def
+of the same tree over the local whose value was stored to the field,
+which reads no racy local, has the same liberal VN after store forwarding
+and may be used for anything. It is also why these are not exempt:
 
-optReadsLoadedLocal takes "the liberal and conservative VNs of a tree
-agree" to mean that the tree reads no local holding a racy load, so CSE
-keeps the tree's liberal key. That holds only if every conservative VN is
+- Elements of arrays of references. The heap VNs of all such arrays share
+  one element type, so after h.A = x, with H.A an object[] and x a
+  string[], x[i], which the JIT takes to be a string, was CSE'd with
+  h.A[i] and got the element of an object[] another thread had stored to
+  the field.
+- String._stringLength and RawArrayData.Length: code trusts them to
+  access the object's data.
+- Loads through other pointers: trusted code reading a method table's
+  flags through RuntimeHelpers.GetMethodTable(obj) learns something about
+  obj and must not be given another object's flags. Method table loads
+  themselves are invariant loads and are keyed like ARR_LENGTH.
+
+optReadsLoadedLocal, which RBO uses, says whether a tree reads a racy
+local at all.
+
+"The liberal and conservative VNs of a tree agree" is taken to mean that
+the tree reads no racy local. That holds only if every conservative VN is
 built from the conservative VNs of the operands, and two value numbering
 sites did not do that:
 
@@ -87,105 +98,118 @@ sites did not do that:
 
 So the data reference of a span over a load of a field,
 Unsafe.Add(ref GetArrayDataReference(tmp2), k), looked like a tree that
-reads nothing racy. It kept its liberal key and was CSE'd with the data
-reference over another load of the field, while the span's length,
-ARR_LENGTH(tmp2), which the commit keys conservatively, stayed on tmp2:
+reads nothing racy and was CSE'd with the data reference over another
+load, while the span's length stayed on tmp2:
 
     var a = x.AsSpan(k, 1);
     h.A = x;                    // the reload below has x's liberal VN
     var b = h.A.AsSpan(k, 8);   // checks k + 8 <= tmp2.Length
     return a[0] + b[7];         // reads x[k + 7]
 
-    lea  rdi, bword ptr [rdx+4*rsi+0x10]  ; &x[k], for a
-    ...
-    mov  rax, gword ptr [rbx+0x08]        ; tmp2 = h.A
-    mov  eax, dword ptr [rax+0x08]        ; tmp2.Length
-    add  rsi, 8
-    cmp  rax, rsi
-    jb   THROW
-    mov  eax, dword ptr [rdi]
-    add  eax, dword ptr [rdi+0x1C]        ; b[7], read through &x[k]
+Vector128/256.Create(array, index) and ReadOnlySpan<T>'s (array, start,
+length) constructor have the same shape. Stock 11.0.1 splits the same
+pair in its Tier1 code (with synthesized PGO it declines the length CSE
+on its own). ARR_ADDR now gets its conservative VN from the conservative
+VNs of the array and the index (ParseArrayAddress takes the VN kind;
+which tree is the array is still decided from the liberal VNs, so both
+parses find the same one), and ExtendPtrVN extends each kind from the
+same kind of its operand. Addresses over locals whose two VNs agree
+number exactly as before.
 
-Stock 11.0.1 at FullOpts CSEs both the length and the data reference
-onto x, so check and access agree; keying only the length conservatively
-split them. The same happens with Vector128/256.Create(array, index),
-whose element address feeds a vector load, and with ReadOnlySpan<T>'s
-(array, start, length) constructor. Stock's Tier1 code (synthesized PGO)
-splits the same pair by declining the length CSE on its own, and copy
-propagation, which compares conservative VNs, could give one span the
-data reference of another; neither depends on this series.
+The importer omits the covariance check of arr[j] = arr[i] on one array
+local, because the value is an element of the very array it goes to. CSE
+could take the value, its address or the store's address from a tree over
+another array with the same liberal VN:
 
-Fix: number the conservative VN of ARR_ADDR from the conservative VNs of
-the array and the index (ParseArrayAddress takes the VN kind; which tree
-is the array is still decided from the liberal VNs, so both parses find
-the same one), and extend each kind in ExtendPtrVN from the same kind of
-its operand. Addresses over locals whose two VNs agree number exactly as
-before. Consumers that read an element address's VN to model the heap use
-its liberal VN; the write barrier form only looks at the array's type.
+    object x = p[i];       // p: an object[] holding a non-string
+    h.A = p;
+    object[] b = h.A;      // another thread stored a string[]
+    b[j] = b[i];           // stored x into the string[], unchecked
 
-That also keys conservatively the bounds-checked element addresses morph
-makes, COMMA(BOUNDS_CHECK(i, ARR_LENGTH(a)), ARR_ADDR(a, i)), when a is a
-racy load, which costs CSEs of struct element accesses over two loads of
-the same field (h.Items[i].X = ...; h.Items[i].Y = ...). Such a tree
-carries its own check, so replacing it as a whole by the same tree over
-another load replaces check and address together; that is sound as long
-as nothing but an access inside the element uses the address.
-optIsCheckedElemAddrUsedInElem recognises that case (same SSA local and
-same index in check and address, user an IND/STOREIND/BLK/STORE_BLK,
-possibly through commas and one constant offset, staying inside the
-element) and keeps the liberal key there. Addresses that leave the
-element (a ref passed on, a vector load, a spilled address) stay
-conservative.
+and likewise p[i] = null; h.A = p; b = h.A; b[i] = b[k] with p a
+string[] stored the element of another thread's object[] into p. Stock
+11.0.1 does both. With the keys above every tree of such a store that
+reads a racy local is keyed conservatively; in addition,
+optCSE_PinCovariantStoreOperands keys the address and the value of every
+in-place store of a reference into an array of references, and the values
+stored to the temp the importer spills such a value to, on their
+conservative VNs, so the check the importer omitted keeps holding
+whatever value numbering forwards.
 
 Cost, PMI over every framework assembly and the sbox engine assemblies
-(217k methods): against the series without this fix, 247 methods' code
-changes (154 framework, 93 sbox; about 20 differ between two runs of the
-same JIT), the total is unchanged within 0.001%, and 99 methods keep a
-bounds check they eliminated before, mostly compound assignments to an
-element of an array field (a[i] |= x through a spilled address). Without
-optIsCheckedElemAddrUsedInElem it would be 365 methods, 243 of them with
-more bounds checks.
+(217k methods), against stock 11.0.1 for this commit together with the
+RBO and strength reduction ones: 7,183 methods' code changes, the total
+grows by 81 KB (0.2%), and 943 methods keep a bounds check they
+eliminated before. The commonest loss is repeated reads of an element of
+a reference array through two loads of the field holding it, and the
+length of an array field loaded twice, which now stay two loads with two
+checks.
 
-Test for the previous commit; fold it into "sbox: JIT: Don't let CSE pair
-a bounds check with a different load" along with it.
-
-RacySpanAddressCse makes spans over loads of a field that another thread
-keeps switching between a short and a long array, in three shapes: a span
-over x, x stored into the field and a span over the reload; the same with
-the span over the reload made first; and two loads of the field without a
-store. Each reads b[7] of the span over the field. The short array is
-followed by an array full of a sentinel, so reading the sentinel means a
-read went past the end of the short array. The test only reads, and runs
-for two seconds with tiering off, as the other tests of the series do.
+The tests under JitBlue run two seconds each with tiering off and only
+read. RacyArrayLengthCse has the length shapes above. RacySpanAddressCse makes spans over loads of a field another thread
+keeps switching between a short and a long array, the short one followed
+by sentinels: a span over x, x stored to the field and a span over the
+reload, in both orders; two loads without a store; and an in-element
+store through a reload followed by Vector256.Create or new Vector<T> over
+the array that was stored. RacyCovariantStoreCse switches a field between
+an object[] holding a non-string and a string[] and checks, through a
+method that is not inlined, that no string[] slot and no string ends up
+holding the non-string.
 ---
- src/coreclr/jit/compiler.h                    |   4 +
+ src/coreclr/jit/compiler.h                    |  19 +
  src/coreclr/jit/gentree.cpp                   |  32 +-
  src/coreclr/jit/gentree.h                     |   5 +-
- src/coreclr/jit/optcse.cpp                    | 338 ++++++++++++++++--
- src/coreclr/jit/optcse.h                      |   3 +
- src/coreclr/jit/valuenum.cpp                  |  69 +++-
+ src/coreclr/jit/optcse.cpp                    | 418 ++++++++++++++++--
+ src/coreclr/jit/optcse.h                      |   6 +
+ src/coreclr/jit/valuenum.cpp                  |  69 ++-
  src/coreclr/jit/valuenum.h                    |   4 +-
- .../RacyArrayLengthCse/RacyArrayLengthCse.cs  | 194 ++++++++++
+ .../RacyArrayLengthCse/RacyArrayLengthCse.cs  | 194 ++++++++
  .../RacyArrayLengthCse.csproj                 |  13 +
- .../RacySpanAddressCse/RacySpanAddressCse.cs  | 157 ++++++++
+ .../RacyCovariantStoreCse.cs                  | 163 +++++++
+ .../RacyCovariantStoreCse.csproj              |  13 +
+ .../RacySpanAddressCse/RacySpanAddressCse.cs  | 224 ++++++++++
  .../RacySpanAddressCse.csproj                 |  13 +
- 11 files changed, 775 insertions(+), 57 deletions(-)
+ 13 files changed, 1116 insertions(+), 57 deletions(-)
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.cs
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyArrayLengthCse/RacyArrayLengthCse.csproj
+ create mode 100644 src/tests/JIT/Regression/JitBlue/RacyCovariantStoreCse/RacyCovariantStoreCse.cs
+ create mode 100644 src/tests/JIT/Regression/JitBlue/RacyCovariantStoreCse/RacyCovariantStoreCse.csproj
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacySpanAddressCse/RacySpanAddressCse.cs
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacySpanAddressCse/RacySpanAddressCse.csproj
 
 diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
-index 5aed1e46e8b..350c2b85485 100644
+index 5aed1e46e8b..347dbe1c82b 100644
 --- a/src/coreclr/jit/compiler.h
 +++ b/src/coreclr/jit/compiler.h
-@@ -8039,6 +8039,10 @@ protected:
+@@ -7945,6 +7945,7 @@ protected:
+     size_t              optCSEhashMaxCountBeforeResize; // Number of entries before resize
+     CSEdsc**            optCSEhash;
+     CSEdsc**            optCSEtab;
++    NodeToUnsignedMap*  optCSEpinnedNodes = nullptr; // see optCSE_PinCovariantStoreOperands
+ 
+     void optCSEstop();
+ 
+@@ -8039,6 +8040,24 @@ protected:
  
      bool optIsCSEcandidate(GenTree* tree, bool isReturn = false);
  
-+    bool optReadsLoadedLocal(GenTree* tree);
++    // How a tree depends on locals holding a load another thread may race with (see optLoadedLocalKind)
++    enum class LoadedLocalKind
++    {
++        None,   // it reads no such local
++        Exempt, // it reads such locals only inside exempt typed heap loads
++        Direct, // it reads such a local otherwise
++    };
 +
-+    bool optIsCheckedElemAddrUsedInElem(GenTree* tree);
++    LoadedLocalKind optLoadedLocalKind(GenTree* tree);
++    bool            optReadsLoadedLocal(GenTree* tree);
++
++    typedef JitHashTable<CORINFO_FIELD_HANDLE, JitPtrKeyFuncs<struct CORINFO_FIELD_STRUCT_>, bool> FieldHandleToBoolMap;
++    FieldHandleToBoolMap* optObjectSizeFields = nullptr; // cache for optIsObjectSizeField
++    bool                  optIsObjectSizeField(CORINFO_FIELD_HANDLE fld);
++
++    void optCSE_PinCovariantStoreOperands();
++    bool optCSE_IsPinned(GenTree* tree);
 +
      // lclNumIsTrueCSE returns true if the LclVar was introduced by the CSE phase of the compiler
      //
@@ -317,66 +341,79 @@ index 33402bcab27..8bdccfcbbff 100644
  
  // GenTreeArrCommon -- A parent class for GenTreeArrLen, GenTreeMDArr
 diff --git a/src/coreclr/jit/optcse.cpp b/src/coreclr/jit/optcse.cpp
-index 8250d119a4e..11f7ebae086 100644
+index 8250d119a4e..8a85af17fa0 100644
 --- a/src/coreclr/jit/optcse.cpp
 +++ b/src/coreclr/jit/optcse.cpp
-@@ -498,6 +498,265 @@ unsigned optCSEKeyToHashIndex(size_t key, size_t optCSEhashSize)
+@@ -482,6 +482,9 @@ void Compiler::optValnumCSE_Init()
+ 
+     optCSECandidateCount = 0;
+     optDoCSE             = false; // Stays false until we find duplicate CSE tree
++
++    // Set in optValnumCSE_Locate
++    optCSEpinnedNodes = nullptr;
+ }
+ 
+ unsigned optCSEKeyToHashIndex(size_t key, size_t optCSEhashSize)
+@@ -498,6 +501,328 @@ unsigned optCSEKeyToHashIndex(size_t key, size_t optCSEhashSize)
      return hash % optCSEhashSize;
  }
  
 +//---------------------------------------------------------------------------
-+// optReadsLoadedLocal: Check whether the value of a tree is computed from a
-+//   local that holds the result of a load another thread may race with.
++// optLoadedLocalKind: Classify how the value of a tree depends on locals that
++//   hold the result of a load another thread may race with.
 +//
 +// Arguments:
 +//    tree - The tree
 +//
 +// Returns:
-+//    true if the tree reads such a local outside of a load of a field or an
-+//    array element.
++//    LoadedLocalKind::Direct if the tree reads such a local outside of an exempt
++//    typed heap load (see below); LoadedLocalKind::Exempt if it reads such locals
++//    only inside exempt typed heap loads; LoadedLocalKind::None otherwise.
 +//
 +// Notes:
 +//    Two loads of the same field get the same liberal VN even though another
-+//    thread may store to the field between them. Treating them as the same
-+//    value is fine as long as each load is replaced as a whole: that is a
-+//    possible outcome of the race.
++//    thread may store to the field between them, and the heap's liberal VNs
++//    forward a value stored to a field to later loads of it. A local holding
++//    such a load is a single read: every use of it must see the same object.
++//    Morph relies on that when it expands an array access (one local for the
++//    length in the bounds check and for the element address), and so does code
++//    that checks a local and then accesses memory through it without a further
++//    check (Span<T>'s constructors, for example). Treating a tree that reads such
++//    a local, e.g. ARR_LENGTH(tmp2), as equal to the same tree over another load
++//    tmp1, or over a local x whose value was stored to the field, because their
++//    liberal VNs match, lets the check test one object while the access uses
++//    another. The conservative VN of such a tree tells the loads apart, so a
++//    Direct tree may only be replaced or folded on the strength of another tree
++//    through conservative VNs.
 +//
-+//    A local that holds the result of such a load is different. It is a single
-+//    read, and every use of the local must see the same object. Morph relies on
-+//    this when it expands an array access: it puts the array in a local and
-+//    uses that local both for the length in the bounds check and for the
-+//    element address. Code that checks a local and then accesses memory through
-+//    it without a further check (Span<T>'s constructors, for example) relies on
-+//    it too. Treating a tree that reads such a local, e.g. ARR_LENGTH(tmp2) or
-+//    (uint)k < (uint)tmp2.Length, as equal to the same tree over a different
-+//    load of the field (tmp1) because their liberal VNs match lets the check
-+//    test one object while the access uses another.
-+//
-+//    The conservative VN of such a tree tells the loads apart, so optimizations
-+//    that would replace or fold such a tree on the strength of another one must
-+//    use conservative VNs for it. This returns false (liberal VNs are fine) for
-+//    - trees whose liberal and conservative VNs agree;
-+//    - trees whose loads all happen inside them (e.g. ARR_LENGTH(IND(x)), or
-+//      a hoisted copy of it);
-+//    - loads of an object field, an array element or a static (IND and BLK
-+//      that are not invariant and whose address is a field or array element
-+//      address), whatever local their address is computed from: the value is
-+//      a racy read of a location with a declared type, and replacing it by
-+//      the same field or element of another load of the reference keeps the
-+//      program type and memory safe.
-+//    Loads through other addresses are not exempt. A method table's flags read
-+//    through RuntimeHelpers.GetMethodTable(obj), say, tell something about
-+//    obj, just like its length or its method table (an invariant load) do,
-+//    and must not come from another object.
++//    Exempt typed heap loads are loads of an object field, a static, or an
++//    element of an array of values (IND and BLK, not invariant, whose address is
++//    a field or array element address). Their value is a racy read of a location
++//    with a declared type, and the liberal VN of such a load names that location
++//    by its field handle or element type, so a load with the same liberal VN
++//    reads a location of the same declared type. Exempt trees may keep liberal
++//    VNs in CSE, but only among themselves: CSE keys them in a space of their own,
++//    so every member of such a group reads the racy locals only through typed
++//    loads of the same locations, and replacing one by another gives each use a
++//    value its location could hold; a tree over a local whose value was merely
++//    forwarded to such a load never joins the group. RBO relates two relops through
++//    liberal VNs only if neither reads a racy local at all (optReadsLoadedLocal).
++//    Not exempt are
++//    - elements of arrays of references: the heap VNs of all such arrays share
++//      one element type, so a load of x[i] with x a string[], which the JIT takes
++//      to be a string, could be given an element of an object[] whose liberal VN
++//      matched;
++//    - fields that state the extent of their own object (String._stringLength,
++//      RawArrayData.Length), which code trusts to access the object's data;
++//    - loads through other addresses: a method table's flags read through
++//      RuntimeHelpers.GetMethodTable(obj) tell something about obj, as its
++//      length or its method table (an invariant load) do.
 +//
 +//    Taking "liberal and conservative VNs agree" as "reads no such local" relies
 +//    on value numbering building every conservative VN from the conservative VNs
-+//    of its operands, element addresses included (see fgValueNumberArrIndexAddr):
-+//    a span's data reference, Unsafe.Add(ref GetArrayDataReference(tmp2), k), must
-+//    not look like the one over another load tmp1, or it is CSE'd with it while
-+//    the span's length check stays on tmp2.
++//    of its operands, element addresses included (see fgValueNumberArrIndexAddr).
 +//
-+bool Compiler::optReadsLoadedLocal(GenTree* tree)
++Compiler::LoadedLocalKind Compiler::optLoadedLocalKind(GenTree* tree)
 +{
 +    auto vnsAgree = [this](GenTree* node) {
 +        ValueNumPair vnp = node->gtVNPair;
@@ -384,7 +421,7 @@ index 8250d119a4e..11f7ebae086 100644
 +               (vnStore->VNNormalValue(vnp.GetLiberal()) == vnStore->VNNormalValue(vnp.GetConservative()));
 +    };
 +
-+    auto isTypedHeapLoad = [this](GenTree* node) {
++    auto isExemptTypedHeapLoad = [this](GenTree* node) {
 +        if (!node->OperIs(GT_IND, GT_BLK) || ((node->gtFlags & GTF_IND_INVARIANT) != 0))
 +        {
 +            return false;
@@ -395,198 +432,258 @@ index 8250d119a4e..11f7ebae086 100644
 +        GenTree*        baseAddr = nullptr;
 +        FieldSeq*       fldSeq   = nullptr;
 +        ssize_t         offset   = 0;
-+        return addr->IsArrayAddr(&arrAddr) ||
-+               (addr->TypeIs(TYP_I_IMPL, TYP_BYREF, TYP_REF) && addr->IsFieldAddr(this, &baseAddr, &fldSeq, &offset));
++
++        if (addr->IsArrayAddr(&arrAddr))
++        {
++            return arrAddr->GetElemType() != TYP_REF;
++        }
++
++        if (addr->TypeIs(TYP_I_IMPL, TYP_BYREF, TYP_REF) && addr->IsFieldAddr(this, &baseAddr, &fldSeq, &offset))
++        {
++            return (baseAddr == nullptr) || !optIsObjectSizeField(fldSeq->GetFieldHandle());
++        }
++
++        return false;
 +    };
 +
 +    // A tree whose liberal and conservative VNs agree does not depend on anything another thread can change.
-+    if (vnsAgree(tree) || isTypedHeapLoad(tree))
++    if (vnsAgree(tree))
 +    {
-+        return false;
++        return LoadedLocalKind::None;
 +    }
 +
-+    // Look for a local read below the tree, skipping typed heap loads and subtrees whose VNs agree. Give up (and
-+    // be conservative) on unusually large trees.
-+    const unsigned       budget  = 64;
-+    unsigned             visited = 0;
-+    ArrayStack<GenTree*> stack(getAllocator(CMK_Generic));
-+    stack.Push(tree);
++    // Look for local reads below the tree, noting whether they are inside an exempt typed heap load, and skipping
++    // subtrees whose VNs agree. Give up (and be conservative) on unusually large trees.
++    struct Item
++    {
++        GenTree* node;
++        bool     underExemptLoad;
++    };
++
++    const unsigned   budget     = 64;
++    unsigned         visited    = 0;
++    bool             sawExempt  = false;
++    ArrayStack<Item> stack(getAllocator(CMK_Generic));
++    stack.Push({tree, false});
 +
 +    while (!stack.Empty())
 +    {
-+        GenTree* const node = stack.Pop();
++        Item const item = stack.Pop();
 +
 +        if (++visited > budget)
 +        {
-+            return true;
++            return LoadedLocalKind::Direct;
 +        }
++
++        GenTree* const node = item.node;
 +
 +        if (node->OperIs(GT_LCL_VAR, GT_LCL_FLD))
 +        {
 +            if (!vnsAgree(node))
 +            {
-+                return true;
++                if (!item.underExemptLoad)
++                {
++                    return LoadedLocalKind::Direct;
++                }
++                sawExempt = true;
 +            }
 +            continue;
 +        }
 +
-+        if ((node != tree) && (vnsAgree(node) || isTypedHeapLoad(node)))
++        if ((node != tree) && vnsAgree(node))
 +        {
 +            continue;
 +        }
 +
-+        node->VisitOperands([&stack](GenTree* op) {
-+            stack.Push(op);
++        bool const underExemptLoad = item.underExemptLoad || isExemptTypedHeapLoad(node);
++        node->VisitOperands([&stack, underExemptLoad](GenTree* op) {
++            stack.Push({op, underExemptLoad});
 +            return GenTree::VisitResult::Continue;
 +        });
 +    }
 +
-+    return false;
++    return sawExempt ? LoadedLocalKind::Exempt : LoadedLocalKind::None;
 +}
 +
 +//---------------------------------------------------------------------------
-+// optIsCheckedElemAddrUsedInElem: Check whether a tree is the address of an array
-+//   element together with the element's own bounds check, used only to access
-+//   memory inside that element.
-+//
-+// Arguments:
-+//    tree - The CSE candidate
-+//
-+// Returns:
-+//    true if the tree is COMMA(BOUNDS_CHECK(i, ARR_LENGTH(a)), ARR_ADDR(a, i)), as
-+//    morph expands a[i], or that plus a constant offset, with the bounds check and
-+//    the address on the same SSA local a and the same index, and the tree's user
-+//    is an indirection that stays inside the element.
++// optReadsLoadedLocal: Check whether a tree reads a local holding a racy load,
++//   directly or inside an exempt typed heap load (see optLoadedLocalKind).
 +//
 +// Notes:
-+//    Such a tree may keep its liberal CSE key although a is a racy load (see
-+//    optReadsLoadedLocal). Replacing it by the same tree over another load b of
-+//    the location replaces the check and the address together: the access goes
-+//    to b's element, which b's own check found in range, as if the load that gave
-+//    a had returned b. Nothing outside the tree can tie the address to a, since it
-+//    only feeds the access. An address that escapes the element (a ref passed on,
-+//    a vector load through it, arithmetic beyond the element) is not covered by
-+//    the check and must stay with its own load, so it is keyed conservatively.
++//    Used where two trees are related through one VN kind for both (RBO): they
++//    may use liberal VNs only if neither reads such a local at all.
 +//
-+bool Compiler::optIsCheckedElemAddrUsedInElem(GenTree* tree)
++bool Compiler::optReadsLoadedLocal(GenTree* tree)
 +{
-+    GenTree* addr   = tree;
-+    ssize_t  offset = 0;
++    return optLoadedLocalKind(tree) != LoadedLocalKind::None;
++}
 +
-+    if (addr->OperIs(GT_ADD) && addr->gtGetOp2()->IsCnsIntOrI() && !addr->gtGetOp2()->IsIconHandle())
++//---------------------------------------------------------------------------
++// optIsObjectSizeField: Check whether an instance field states the extent of
++//   its own object (String._stringLength, RawArrayData.Length).
++//
++// Arguments:
++//    fld - The field
++//
++bool Compiler::optIsObjectSizeField(CORINFO_FIELD_HANDLE fld)
++{
++    if (optObjectSizeFields == nullptr)
 +    {
-+        offset = addr->gtGetOp2()->AsIntCon()->IconValue();
-+        addr   = addr->gtGetOp1();
++        optObjectSizeFields = new (getAllocator(CMK_Generic)) FieldHandleToBoolMap(getAllocator(CMK_Generic));
 +    }
 +
-+    if (!addr->OperIs(GT_COMMA) || !addr->gtGetOp1()->OperIs(GT_BOUNDS_CHECK) ||
-+        !addr->gtGetOp2()->OperIs(GT_ARR_ADDR))
++    bool isSizeField;
++    if (optObjectSizeFields->Lookup(fld, &isSizeField))
 +    {
-+        return false;
++        return isSizeField;
 +    }
 +
-+    GenTreeBoundsChk* const check   = addr->gtGetOp1()->AsBoundsChk();
-+    GenTreeArrAddr* const   arrAddr = addr->gtGetOp2()->AsArrAddr();
-+
-+    // The checked length is ARR_LENGTH of a local, possibly widened.
-+    GenTree* length = check->GetArrayLength();
-+    if (length->OperIs(GT_CAST))
++    CORINFO_CLASS_HANDLE const cls = info.compCompHnd->getFieldClass(fld);
++    if (cls == impGetStringClass())
 +    {
-+        length = length->gtGetOp1();
++        isSizeField = (info.compCompHnd->getFieldOffset(fld) == OFFSETOF__CORINFO_String__stringLen);
++    }
++    else
++    {
++        const char* nameSpace = nullptr;
++        const char* name      = info.compCompHnd->getClassNameFromMetadata(cls, &nameSpace);
++        isSizeField           = (name != nullptr) && (nameSpace != nullptr) && (strcmp(name, "RawArrayData") == 0) &&
++                      (strcmp(nameSpace, "System.Runtime.CompilerServices") == 0);
 +    }
 +
-+    if (!length->OperIs(GT_ARR_LENGTH) || !length->AsArrLen()->ArrRef()->OperIs(GT_LCL_VAR))
-+    {
-+        return false;
-+    }
++    optObjectSizeFields->Set(fld, isSizeField);
++    return isSizeField;
++}
 +
-+    GenTreeLclVar* const checkedArr = length->AsArrLen()->ArrRef()->AsLclVar();
++//---------------------------------------------------------------------------
++// optCSE_PinCovariantStoreOperands: Find the operands of array stores whose
++//   covariance check was omitted, which CSE must not take from another load.
++//
++// Notes:
++//    A store of an object reference into an element of an array of references
++//    is done in place, rather than through CORINFO_HELP_ARRADDR_ST, only when
++//    gtCanSkipCovariantStoreCheck found the check unnecessary. One of its reasons,
++//    arr[i] = arr[j] on one array local, is a fact about object identity: the
++//    value is an element of the very array it is stored into, so its type fits.
++//    That stays true only while the value and the address both come from that
++//    one array object. CSE keyed on liberal VNs can break it: a liberal VN does
++//    not tell apart two loads of a field another thread writes, and the heap's
++//    liberal VNs forward a value stored through one load to a load through
++//    another, or through an array local with the same liberal VN. Replacing the
++//    loaded value (or its address) by one read from another array, or the store's
++//    address by one into another array, stores an object into an array whose
++//    element type it may not have, e.g. a non-string into a string[].
++//
++//    The other reasons (a null value, an exactly known object[], a sealed element
++//    type) are about types, which another load of the same location shares; but
++//    the stores cannot be told apart after import, so all such stores are pinned.
++//
++//    Pinned are every node of the store's address and of its value, and, when the
++//    value is a local (the importer spills the loaded value to a temp to keep the
++//    order of exceptions), every node of the values stored to that local, again
++//    following locals. Pinned trees are keyed on their conservative VN, so they
++//    only match trees over the same loads, and never a tree keyed on a liberal VN
++//    that happens to be the same.
++//
++void Compiler::optCSE_PinCovariantStoreOperands()
++{
++    optCSEpinnedNodes = nullptr;
 +
-+    // The address is an element of the same SSA local, at the checked index.
-+    GenTree* arr   = nullptr;
-+    ValueNum inxVN = ValueNumStore::NoVN;
-+    arrAddr->ParseArrayAddress(this, &arr, &inxVN, VNK_Conservative);
-+
-+    if ((arr == nullptr) || !arr->OperIs(GT_LCL_VAR) || (arr->AsLclVar()->GetLclNum() != checkedArr->GetLclNum()) ||
-+        (arr->AsLclVar()->GetSsaNum() != checkedArr->GetSsaNum()) || (inxVN == ValueNumStore::NoVN))
-+    {
-+        return false;
-+    }
-+
-+    GenTree* const checkedInx   = check->GetIndex();
-+    ValueNum const checkedInxVN = vnStore->VNConservativeNormalValue(checkedInx->gtVNPair);
-+    inxVN                       = vnStore->VNNormalValue(inxVN);
-+
-+    bool sameIndex = (inxVN == checkedInxVN);
-+    if (!sameIndex && vnStore->IsVNConstant(inxVN) && vnStore->IsVNConstant(checkedInxVN))
-+    {
-+        sameIndex =
-+            (vnStore->CoercedConstantValue<ssize_t>(inxVN) == vnStore->CoercedConstantValue<ssize_t>(checkedInxVN));
-+    }
-+#ifdef TARGET_64BIT
-+    if (!sameIndex && checkedInx->TypeIs(TYP_INT))
-+    {
-+        // Morph widens the index of the address with an unsigned cast.
-+        sameIndex = (inxVN == vnStore->VNForCast(checkedInxVN, TYP_I_IMPL, TYP_INT, /* srcIsUnsigned */ true));
-+    }
-+#endif // TARGET_64BIT
-+
-+    if (!sameIndex)
-+    {
-+        return false;
-+    }
-+
-+    // The user must access memory inside the element, through this address. Look
-+    // through commas that only pass the address on (morph puts the stores to the
-+    // array and index temps in front of it) and a constant field offset.
-+    GenTree* use       = tree;
-+    GenTree* user      = tree->gtGetParent(nullptr);
-+    bool     sawOffset = false;
-+
-+    while (user != nullptr)
-+    {
-+        if (user->OperIs(GT_COMMA) && (user->gtGetOp2() == use))
++    auto pinTree = [this](GenTree* tree) {
++        if (optCSEpinnedNodes == nullptr)
 +        {
-+            use  = user;
-+            user = user->gtGetParent(nullptr);
++            optCSEpinnedNodes = new (getAllocator(CMK_CSE)) NodeToUnsignedMap(getAllocator(CMK_CSE));
 +        }
-+        else if (!sawOffset && user->OperIs(GT_ADD) && (user->gtGetOp1() == use) && user->gtGetOp2()->IsCnsIntOrI() &&
-+                 !user->gtGetOp2()->IsIconHandle())
++
++        ArrayStack<GenTree*> stack(getAllocator(CMK_CSE));
++        stack.Push(tree);
++        while (!stack.Empty())
 +        {
-+            offset += user->gtGetOp2()->AsIntCon()->IconValue();
-+            sawOffset = true;
-+            use       = user;
-+            user      = user->gtGetParent(nullptr);
++            GenTree* const node = stack.Pop();
++            optCSEpinnedNodes->Set(node, 1, NodeToUnsignedMap::Overwrite);
++            node->VisitOperands([&stack](GenTree* op) {
++                stack.Push(op);
++                return GenTree::VisitResult::Continue;
++            });
 +        }
-+        else
++    };
++
++    // Locals whose stored values feed a pinned store.
++    jitstd::vector<bool> pinnedLocals(lvaCount, false, getAllocator(CMK_CSE));
++    bool                 anyPinnedLocal = false;
++
++    auto noteValueLocal = [&](GenTree* value) {
++        GenTree* const effective = value->gtEffectiveVal();
++        if (effective->OperIs(GT_LCL_VAR) && !pinnedLocals[effective->AsLclVar()->GetLclNum()])
 +        {
-+            break;
++            pinnedLocals[effective->AsLclVar()->GetLclNum()] = true;
++            anyPinnedLocal                                     = true;
++            return true;
++        }
++        return false;
++    };
++
++    for (BasicBlock* const block : Blocks())
++    {
++        for (Statement* const stmt : block->NonPhiStatements())
++        {
++            for (GenTree* const node : stmt->TreeList())
++            {
++                if (!node->OperIs(GT_STOREIND) || !node->TypeIs(TYP_REF))
++                {
++                    continue;
++                }
++
++                GenTreeArrAddr* arrAddr = nullptr;
++                if (!node->AsIndir()->Addr()->gtEffectiveVal()->IsArrayAddr(&arrAddr) ||
++                    (arrAddr->GetElemType() != TYP_REF))
++                {
++                    continue;
++                }
++
++                pinTree(node->AsIndir()->Addr());
++                pinTree(node->AsIndir()->Data());
++                noteValueLocal(node->AsIndir()->Data());
++            }
 +        }
 +    }
 +
-+    if ((user == nullptr) || !user->OperIs(GT_IND, GT_STOREIND, GT_BLK, GT_STORE_BLK) ||
-+        (user->AsIndir()->Addr() != use))
++    // Pin what is stored to those locals, until no new local is found.
++    bool changed = anyPinnedLocal;
++    while (changed)
 +    {
-+        return false;
++        changed = false;
++        for (BasicBlock* const block : Blocks())
++        {
++            for (Statement* const stmt : block->NonPhiStatements())
++            {
++                for (GenTree* const node : stmt->TreeList())
++                {
++                    if (node->OperIs(GT_STORE_LCL_VAR) && pinnedLocals[node->AsLclVar()->GetLclNum()] &&
++                        !optCSE_IsPinned(node->AsLclVar()->Data()))
++                    {
++                        pinTree(node->AsLclVar()->Data());
++                        changed |= noteValueLocal(node->AsLclVar()->Data());
++                    }
++                }
++            }
++        }
 +    }
++}
 +
-+    ValueSize const accessSize = user->AsIndir()->ValueSize();
-+    if (!accessSize.IsExact())
-+    {
-+        return false;
-+    }
-+
-+    unsigned const elemSize = (arrAddr->GetElemType() == TYP_STRUCT)
-+                                  ? typGetObjLayout(arrAddr->GetElemClassHandle())->GetSize()
-+                                  : genTypeSize(arrAddr->GetElemType());
-+
-+    return (offset >= 0) && ((size_t)offset + accessSize.GetExact() <= elemSize);
++//---------------------------------------------------------------------------
++// optCSE_IsPinned: Check whether a tree was pinned by optCSE_PinCovariantStoreOperands.
++//
++bool Compiler::optCSE_IsPinned(GenTree* tree)
++{
++    unsigned value;
++    return (optCSEpinnedNodes != nullptr) && optCSEpinnedNodes->Lookup(tree, &value);
 +}
 +
  //---------------------------------------------------------------------------
  // optValnumCSE_Index:
  //               - Returns the CSE index to use for this tree,
-@@ -523,9 +782,18 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -523,9 +848,24 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
      const bool enableSharedConstCSE = optSharedConstantCSEEnabled();
      bool       isSharedConst        = false;
  
@@ -594,21 +691,27 @@ index 8250d119a4e..11f7ebae086 100644
 -    ValueNum vnLib     = tree->GetVN(VNK_Liberal);
 -    ValueNum vnLibNorm = vnStore->VNNormalValue(vnLib);
 +    // We use the liberal Value numbers when building the set of CSE, except for
-+    // trees that read a local holding a racy load (see optReadsLoadedLocal).
++    // trees that read a local holding a racy load (see optLoadedLocalKind).
 +    // Replacing such a tree by the value of a tree over a different load would
 +    // let some uses of the local see one object and others another, e.g. the
-+    // length in a bounds check and the array in the access it guards. An element
-+    // address checked by its own bounds check and only used inside the element is
-+    // replaced together with its check (see optIsCheckedElemAddrUsedInElem).
-+    const ValueNumKind vnKind =
-+        (optReadsLoadedLocal(tree) && !optIsCheckedElemAddrUsedInElem(tree)) ? VNK_Conservative : VNK_Liberal;
++    // length in a bounds check and the array in the access it guards. Trees that
++    // read such locals only through exempt typed heap loads keep their liberal VN
++    // but are keyed in a space of their own, so they only ever match each other.
++    // The value and the address of an array store whose covariance check was
++    // omitted are always keyed on their conservative VN (see
++    // optCSE_PinCovariantStoreOperands).
++    const bool            isPinned = optCSE_IsPinned(tree) && !tree->OperIsConst();
++    const LoadedLocalKind loadedKind =
++        isPinned ? LoadedLocalKind::Direct : optLoadedLocalKind(tree);
++    const ValueNumKind vnKind            = (loadedKind == LoadedLocalKind::Direct) ? VNK_Conservative : VNK_Liberal;
 +    const bool         isConservativeKey = (vnKind == VNK_Conservative);
++    const bool         isExemptKey       = (loadedKind == LoadedLocalKind::Exempt);
 +    ValueNum           vn                = tree->GetVN(vnKind);
 +    ValueNum           vnNorm            = vnStore->VNNormalValue(vn);
  
      // We use the normal value number because we want the CSE candidate to
      // represent all expressions that produce the same normal value number.
-@@ -543,7 +811,7 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -543,7 +883,7 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
      // set of exceptions for the CSE uses.
      //
  
@@ -617,7 +720,7 @@ index 8250d119a4e..11f7ebae086 100644
      //
      // The only exception to using the normal value is for the GT_COMMA nodes.
      // Here we check to see if we have a GT_COMMA with a different value number
-@@ -561,32 +829,33 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -561,32 +901,33 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
      if (tree->OperIs(GT_COMMA) && !varTypeIsStruct(tree))
      {
          // op2 is the value produced by a GT_COMMA
@@ -658,7 +761,7 @@ index 8250d119a4e..11f7ebae086 100644
  
          // We don't share small offset constants when they require a reloc
          // Also, we don't share non-null const gc handles
-@@ -600,19 +869,19 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -600,19 +941,19 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
              //
              // This is the only case where the hash key is not a ValueNumber
              //
@@ -682,16 +785,17 @@ index 8250d119a4e..11f7ebae086 100644
      }
  
      // Make sure that the result of Is_Shared_Const_CSE(key) matches isSharedConst.
-@@ -631,7 +900,7 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -631,7 +972,8 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
  
      for (hashDsc = optCSEhash[hval]; hashDsc; hashDsc = hashDsc->csdNextInBucket)
      {
 -        if (hashDsc->csdHashKey != key)
-+        if ((hashDsc->csdHashKey != key) || (hashDsc->csdIsConservativeKey != isConservativeKey))
++        if ((hashDsc->csdHashKey != key) || (hashDsc->csdIsConservativeKey != isConservativeKey) ||
++            (hashDsc->csdIsExemptKey != isExemptKey))
          {
              continue;
          }
-@@ -664,6 +933,7 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -664,6 +1006,7 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
              {
                  GenTree* prevTree  = hashDsc->csdTreeList.tslTree;
                  ValueNum prevVnLib = prevTree->GetVN(VNK_Liberal);
@@ -699,7 +803,7 @@ index 8250d119a4e..11f7ebae086 100644
                  if (prevVnLib != vnLib)
                  {
                      ValueNum prevExceptionSet = vnStore->VNExceptionSet(prevVnLib);
-@@ -752,18 +1022,19 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -752,18 +1095,20 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
              ++optCSEhashCount;
              hashDsc = new (this, CMK_CSE) CSEdsc;
  
@@ -721,6 +825,7 @@ index 8250d119a4e..11f7ebae086 100644
 +            hashDsc->csdIndex             = 0;
 +            hashDsc->csdIsSharedConst     = false;
 +            hashDsc->csdIsConservativeKey = isConservativeKey;
++            hashDsc->csdIsExemptKey       = isExemptKey;
 +            hashDsc->csdLiveAcrossCall    = false;
 +            hashDsc->csdDefCount          = 0;
 +            hashDsc->csdUseCount          = 0;
@@ -731,7 +836,7 @@ index 8250d119a4e..11f7ebae086 100644
  
              hashDsc->csdTreeList.tslTree  = tree;
              hashDsc->csdTreeList.tslStmt  = stmt;
-@@ -823,6 +1094,10 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+@@ -823,6 +1168,14 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
              if (!Compiler::Is_Shared_Const_CSE(key))
              {
                  vnPrint((unsigned)key, 0);
@@ -739,10 +844,23 @@ index 8250d119a4e..11f7ebae086 100644
 +                {
 +                    printf(" (conservative)");
 +                }
++                if (isExemptKey)
++                {
++                    printf(" (exempt)");
++                }
              }
              else
              {
-@@ -4902,8 +5177,11 @@ void CSE_HeuristicCommon::PerformCSE(CSE_Candidate* successfulCandidate)
+@@ -850,6 +1203,8 @@ unsigned Compiler::optValnumCSE_Index(GenTree* tree, Statement* stmt)
+ //
+ bool Compiler::optValnumCSE_Locate(CSE_HeuristicCommon* heuristic)
+ {
++    optCSE_PinCovariantStoreOperands();
++
+     for (BasicBlock* const block : Blocks())
+     {
+         /* Make the block publicly available */
+@@ -4902,8 +5257,11 @@ void CSE_HeuristicCommon::PerformCSE(CSE_Candidate* successfulCandidate)
          // Ignore this node if the gtCSEnum value has been cleared
          if (IS_CSE_INDEX(lst->tslTree->gtCSEnum))
          {
@@ -757,15 +875,18 @@ index 8250d119a4e..11f7ebae086 100644
              ssize_t curConstValue = isSharedConst ? m_compiler->vnStore->CoercedConstantValue<ssize_t>(currVN) : 0;
  
 diff --git a/src/coreclr/jit/optcse.h b/src/coreclr/jit/optcse.h
-index 4dd088afb78..c2e3d3f20ab 100644
+index 4dd088afb78..2e08915b220 100644
 --- a/src/coreclr/jit/optcse.h
 +++ b/src/coreclr/jit/optcse.h
-@@ -404,6 +404,9 @@ struct CSEdsc
+@@ -404,6 +404,12 @@ struct CSEdsc
      // true if this CSE is a shared const
      bool csdIsSharedConst;
  
-+    // true if csdHashKey is a conservative VN (see optReadsLoadedLocal)
++    // true if csdHashKey is a conservative VN (see optLoadedLocalKind)
 +    bool csdIsConservativeKey;
++
++    // true if csdHashKey is in the space of trees that read racy locals only through exempt typed heap loads
++    bool csdIsExemptKey;
 +
      // true if this CSE is live across a call
      bool csdLiveAcrossCall;
@@ -1129,12 +1250,200 @@ index 00000000000..0f35c3ab58b
 +    <CLRTestEnvironmentVariable Include="DOTNET_TieredCompilation" Value="0" />
 +  </ItemGroup>
 +</Project>
+diff --git a/src/tests/JIT/Regression/JitBlue/RacyCovariantStoreCse/RacyCovariantStoreCse.cs b/src/tests/JIT/Regression/JitBlue/RacyCovariantStoreCse/RacyCovariantStoreCse.cs
+new file mode 100644
+index 00000000000..d8db5c9907e
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/RacyCovariantStoreCse/RacyCovariantStoreCse.cs
+@@ -0,0 +1,163 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++// A field of type object[] is loaded while another thread keeps switching it between an
++// object[] holding a non-string and a string[]. Value numbering forwards a value stored to the
++// field to later loads of it, and does not tell apart arrays of different reference types, so
++// CSE used to take one of these trees from a tree over a different array:
++// - the value of b[j] = b[i], whose covariance check the importer omits because the value is
++//   an element of the same array: the value came from another array, and a non-string was
++//   stored into a string[];
++// - the address of such a store: the store went to another array;
++// - an element of a string[], which the JIT takes to be a string: it came from an object[].
++//
++// Detection reads the suspect slot as object and compares its type, in a method that is not
++// inlined, so the JIT cannot assume the type it would have in a string[]. A non-string put in a
++// string[] is cleared right away. Nothing is written outside an array.
++
++namespace RacyCovariantStoreCse;
++
++using System;
++using System.Runtime.CompilerServices;
++using System.Threading;
++using Xunit;
++
++public sealed class Marker
++{
++}
++
++public sealed class Holder
++{
++    public object[] A = new object[4];
++}
++
++public class RacyCovariantStoreCse
++{
++    private static volatile bool s_stop;
++    private static volatile string s_failure;
++    private static object s_sink;
++
++    // b[j] = b[i] on the reload of the field: the value must come from the reload, not from p.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void CopyAfterStore(Holder h, object[] p, int i, int j)
++    {
++        object x = p[i];
++        h.A = p;
++        object[] b = h.A;
++        b[j] = b[i];
++        s_sink = x;
++    }
++
++    // p is a string[]; b[i] = b[k] on the reload must store into the reload, not into p.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void CopyAfterNullStore(Holder h, object[] p, int i, int k)
++    {
++        p[i] = null;
++        h.A = p;
++        object[] b = h.A;
++        b[i] = b[k];
++    }
++
++    // x[i] of a string[] must come from x, not from the reload of the field x was stored to.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static object ElementAfterStore(Holder h, string[] x, int i)
++    {
++        h.A = x;
++        object o = h.A[i];
++        string s = x[i];
++        s_sink = o;
++        return s;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static bool IsNonString(object o) => (o != null) && (o.GetType() != typeof(string));
++
++    private static void Fail(int shape)
++    {
++        s_failure = $"shape {shape} gave a string[] slot or a string a non-string";
++        s_stop = true;
++    }
++
++    private static void Victim(Holder h, string[] strings, Marker marker, int shape)
++    {
++        while (!s_stop)
++        {
++            switch (shape)
++            {
++                case 0:
++                    CopyAfterStore(h, new object[] { marker, marker, marker, marker }, 0, 1);
++                    if (IsNonString(strings[1]))
++                    {
++                        strings[1] = null;
++                        Fail(shape);
++                    }
++                    break;
++
++                case 1:
++                    CopyAfterNullStore(h, strings, 1, 0);
++                    if (IsNonString(strings[1]))
++                    {
++                        strings[1] = null;
++                        Fail(shape);
++                    }
++                    strings[0] = "s0";
++                    break;
++
++                default:
++                    if (IsNonString(ElementAfterStore(h, strings, 0)))
++                    {
++                        Fail(shape);
++                    }
++                    break;
++            }
++        }
++    }
++
++    private static void Swapper(Holder h, string[] strings, Marker marker)
++    {
++        object[] objects = new object[] { marker, marker, marker, marker };
++        while (!s_stop)
++        {
++            h.A = strings;
++            h.A = objects;
++        }
++    }
++
++    [Fact]
++    public static int TestEntryPoint()
++    {
++        if (Environment.ProcessorCount < 2)
++        {
++            return 100;
++        }
++
++        var marker = new Marker();
++        var threads = new Thread[6];
++        for (int shape = 0; shape < 3; shape++)
++        {
++            var h = new Holder();
++            var strings = new string[] { "s0", "s1", "s2", "s3" };
++            int s = shape;
++            threads[2 * shape] = new Thread(() => Victim(h, strings, marker, s));
++            threads[2 * shape + 1] = new Thread(() => Swapper(h, strings, marker));
++        }
++
++        foreach (Thread t in threads)
++            t.Start();
++
++        // Without the fix this fails within milliseconds.
++        Thread.Sleep(2000);
++        s_stop = true;
++
++        foreach (Thread t in threads)
++            t.Join();
++
++        if (s_failure != null)
++        {
++            Console.WriteLine(s_failure);
++            return 101;
++        }
++
++        return 100;
++    }
++}
+diff --git a/src/tests/JIT/Regression/JitBlue/RacyCovariantStoreCse/RacyCovariantStoreCse.csproj b/src/tests/JIT/Regression/JitBlue/RacyCovariantStoreCse/RacyCovariantStoreCse.csproj
+new file mode 100644
+index 00000000000..0f35c3ab58b
+--- /dev/null
++++ b/src/tests/JIT/Regression/JitBlue/RacyCovariantStoreCse/RacyCovariantStoreCse.csproj
+@@ -0,0 +1,13 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <Optimize>True</Optimize>
++    <!-- Needed for CLRTestEnvironmentVariable -->
++    <RequiresProcessIsolation>true</RequiresProcessIsolation>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="$(MSBuildProjectName).cs" />
++
++    <!-- Optimize the racing methods on their first call -->
++    <CLRTestEnvironmentVariable Include="DOTNET_TieredCompilation" Value="0" />
++  </ItemGroup>
++</Project>
 diff --git a/src/tests/JIT/Regression/JitBlue/RacySpanAddressCse/RacySpanAddressCse.cs b/src/tests/JIT/Regression/JitBlue/RacySpanAddressCse/RacySpanAddressCse.cs
 new file mode 100644
-index 00000000000..6e483ad613b
+index 00000000000..45e36874650
 --- /dev/null
 +++ b/src/tests/JIT/Regression/JitBlue/RacySpanAddressCse/RacySpanAddressCse.cs
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,224 @@
 +// Licensed to the .NET Foundation under one or more agreements.
 +// The .NET Foundation licenses this file to you under the MIT license.
 +
@@ -1147,8 +1456,13 @@ index 00000000000..6e483ad613b
 +// same value: the span over the reload was checked against the length of the array the
 +// reload returned, but read from the array of the other load.
 +//
-+// The test only reads. The short array is followed by a marker array full of a sentinel;
-+// reading the sentinel means a read went past the end of the short array.
++// It also covers the reverse direction: an in-element store through a reload of the field,
++// whose checked element address must not serve a wider access over the array that was
++// stored to the field (a vector load whose own guard tested that array's length).
++//
++// The test only reads past arrays (stores stay inside the element they checked). The short
++// array is followed by a marker array full of a sentinel; reading the sentinel means a read
++// went past the end of the short array.
 +
 +namespace RacySpanAddressCse;
 +
@@ -1200,6 +1514,25 @@ index 00000000000..6e483ad613b
 +        return a[0] + b[7];
 +    }
 +
++    // Reverse direction: the store's checked address &reload[k] must not be reused for the
++    // vector load over x, whose guard tested x.Length.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static int ReloadStoreThenVector256(Holder h, int[] x, int k)
++    {
++        h.A = x;
++        h.A[k] = LongFill;
++        return System.Runtime.Intrinsics.Vector256.GetElement(System.Runtime.Intrinsics.Vector256.Create(x, k), 7);
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static int ReloadStoreThenVectorT(Holder h, int[] x, int k)
++    {
++        h.A = x;
++        h.A[k] = LongFill;
++        System.Numerics.Vector<int> v = new System.Numerics.Vector<int>(x, k);
++        return v[System.Numerics.Vector<int>.Count - 1];
++    }
++
 +    private static bool ReadSentinel(int r) => (r == Sentinel) || (r == Sentinel + LongFill);
 +
 +    private sealed class Race
@@ -1243,6 +1576,49 @@ index 00000000000..6e483ad613b
 +        }
 +    }
 +
++    // x is the long array; the swapper publishes the short one, with the sentinel after it.
++    private static void ReverseVictim(Race race, int shape)
++    {
++        Holder h = race.H;
++        int[] x = new int[64];
++        Array.Fill(x, LongFill);
++        while (!s_stop)
++        {
++            int[] shortArray = new int[2];
++            int[] marker = new int[16];
++            marker.AsSpan().Fill(Sentinel);
++            race.Short = shortArray;
++
++            for (int i = 0; (i < 64) && !s_stop; i++)
++            {
++                try
++                {
++                    int r = (shape == 3) ? ReloadStoreThenVector256(h, x, 1) : ReloadStoreThenVectorT(h, x, 1);
++                    if (r != LongFill)
++                    {
++                        s_failure = $"shape {shape} read outside the array its guard tested";
++                        s_stop = true;
++                    }
++                }
++                catch (ArgumentOutOfRangeException)
++                {
++                    // The vector's guard tested the short array: wrong, but it reads nothing.
++                }
++            }
++
++            GC.KeepAlive(marker);
++        }
++    }
++
++    private static void ReverseSwapper(Race race)
++    {
++        Holder h = race.H;
++        while (!s_stop)
++        {
++            h.A = race.Short;
++        }
++    }
++
 +    private static void Swapper(Race race)
 +    {
 +        Holder h = race.H;
@@ -1264,13 +1640,13 @@ index 00000000000..6e483ad613b
 +        }
 +
 +        // A victim and a swapper per shape.
-+        var threads = new Thread[6];
-+        for (int shape = 0; shape < 3; shape++)
++        var threads = new Thread[10];
++        for (int shape = 0; shape < 5; shape++)
 +        {
 +            var race = new Race();
 +            int s = shape;
-+            threads[2 * shape] = new Thread(() => Victim(race, s));
-+            threads[2 * shape + 1] = new Thread(() => Swapper(race));
++            threads[2 * shape] = (shape < 3) ? new Thread(() => Victim(race, s)) : new Thread(() => ReverseVictim(race, s));
++            threads[2 * shape + 1] = (shape < 3) ? new Thread(() => Swapper(race)) : new Thread(() => ReverseSwapper(race));
 +        }
 +
 +        foreach (Thread t in threads)

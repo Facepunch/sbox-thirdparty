@@ -94,10 +94,10 @@ multiply is unchanged and 47 bytes smaller.
  create mode 100644 src/tests/JIT/Regression/JitBlue/JaggedLoopCloneSelfWrite/JaggedLoopCloneSelfWrite.csproj
 
 diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
-index fdf6dbb5fe8..6962b7357b4 100644
+index be8795edb73..b5e68cc94c4 100644
 --- a/src/coreclr/jit/compiler.h
 +++ b/src/coreclr/jit/compiler.h
-@@ -9445,6 +9445,15 @@ public:
+@@ -9460,6 +9460,15 @@ public:
          FlowGraphNaturalLoop* loop;
          const bool            cloneForArrayBounds;
          const bool            cloneForGDVTests;
@@ -113,7 +113,7 @@ index fdf6dbb5fe8..6962b7357b4 100644
          LoopCloneVisitorInfo(LoopCloneContext*     context,
                               FlowGraphNaturalLoop* loop,
                               Statement*            stmt,
-@@ -9455,11 +9464,13 @@ public:
+@@ -9470,11 +9479,13 @@ public:
              , loop(loop)
              , cloneForArrayBounds(cloneForArrayBounds)
              , cloneForGDVTests(cloneForGDVTests)

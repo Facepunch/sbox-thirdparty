@@ -40,10 +40,10 @@ happen inside them, are still folded as before.
  create mode 100644 src/tests/JIT/Regression/JitBlue/RacyRelopRbo/RacyRelopRbo.csproj
 
 diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
-index 350c2b85485..fdf6dbb5fe8 100644
+index 347dbe1c82b..be8795edb73 100644
 --- a/src/coreclr/jit/compiler.h
 +++ b/src/coreclr/jit/compiler.h
-@@ -8430,7 +8430,7 @@ public:
+@@ -8445,7 +8445,7 @@ public:
      bool                  optRedundantDominatingBranch(BasicBlock* const block);
      bool                  optRedundantBranch(BasicBlock* const block);
      bool                  optJumpThreadDom(BasicBlock* const block, BasicBlock* const domBlock, bool domIsSameRelop);
