@@ -1,0 +1,542 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 14:04:31 +0000
+Subject: sbox: Take a conversion's fallback bounds from its caller
+
+Calls racing on one Decoder or Encoder share its fallback buffer, and the
+buffer kept the end of the current call's output (decoders) or input
+(encoders) in instance fields. A racing call re-initialising the buffer
+moved that end, so DecoderFallbackBuffer.InternalFallback could write the
+fallback chars past the caller's destination, and
+EncoderFallbackBuffer.InternalFallback could read a low surrogate past the
+caller's input. UnicodeEncoding, UTF32Encoding and UTF7Encoding all reach
+these through their pointer paths.
+
+InternalFallback now takes the bounds as arguments from the conversion
+that calls it: the end of its output for a decoder, the start and end of
+its input for an encoder. They live in that call's locals, so neither a
+call racing on the same Decoder or Encoder nor a conversion that Fallback
+runs on the same thread can move them, and nothing outlives the call.
+This also closes the overrun stock has when a reentrant fallback (one
+buffer shared by an outer and a nested conversion) re-initialises the
+buffer: the outer call's writes stay inside its own destination.
+InternalInitialize no longer takes the end; charStart and byteStart stay
+instance fields, which only mark the buffer initialized or give the index
+passed to Fallback.
+
+The encoder also keeps a caller's input pointer from pointing before the
+input: racing calls can hand a call another call's leftover high surrogate
+and fallback data, and the caller then steps back over a char it never
+read.
+---
+ .../src/System/Text/DecoderFallback.cs        | 12 ++--
+ .../src/System/Text/EncoderFallback.cs        | 25 +++++--
+ .../src/System/Text/Encoding.cs               |  8 +--
+ .../src/System/Text/UTF32Encoding.cs          | 24 +++----
+ .../src/System/Text/UnicodeEncoding.cs        | 66 +++++++++----------
+ 5 files changed, 74 insertions(+), 61 deletions(-)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Text/DecoderFallback.cs b/src/libraries/System.Private.CoreLib/src/System/Text/DecoderFallback.cs
+index 9fc078443f6..1d000b48982 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Text/DecoderFallback.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Text/DecoderFallback.cs
+@@ -57,9 +57,10 @@ public virtual void Reset()
+         }
+ 
+         // Internal items to help us figure out what we're doing as far as error messages, etc.
+-        // These help us with our performance and messages internally
++        // These help us with our performance and messages internally.
++        // byteStart only gives the index passed to Fallback. Calls racing on one decoder share this buffer,
++        // so it may be another call's; it never addresses memory.
+         internal unsafe byte* byteStart;
+-        internal unsafe char* charEnd;
+ 
+         internal Encoding? _encoding;
+         internal DecoderNLS? _decoder;
+@@ -74,10 +75,9 @@ internal unsafe void InternalReset()
+ 
+         // Set the above values
+         // This can't be part of the constructor because DecoderFallbacks would have to know how to implement these.
+-        internal unsafe void InternalInitialize(byte* byteStart, char* charEnd)
++        internal unsafe void InternalInitialize(byte* byteStart)
+         {
+             this.byteStart = byteStart;
+-            this.charEnd = charEnd;
+         }
+ 
+         internal static DecoderFallbackBuffer CreateAndInitialize(Encoding encoding, DecoderNLS? decoder, int originalByteCount)
+@@ -104,7 +104,9 @@ internal static DecoderFallbackBuffer CreateAndInitialize(Encoding encoding, Dec
+         // Right now this has both bytes and bytes[], since we might have extra bytes, hence the
+         // array, and we might need the index, hence the byte*
+         // Don't touch ref chars unless we succeed
+-        internal unsafe bool InternalFallback(byte[] bytes, byte* pBytes, ref char* chars)
++        // charEnd is the end of the caller's output, which bounds the writes. It isn't kept in the buffer, where a
++        // call racing on the same decoder, or a conversion that Fallback runs on this thread, could move it.
++        internal unsafe bool InternalFallback(byte[] bytes, byte* pBytes, ref char* chars, char* charEnd)
+         {
+             Debug.Assert(byteStart != null, "[DecoderFallback.InternalFallback]Used InternalFallback without calling InternalInitialize");
+ 
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Text/EncoderFallback.cs b/src/libraries/System.Private.CoreLib/src/System/Text/EncoderFallback.cs
+index fdd585b0233..731fe7639ce 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Text/EncoderFallback.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Text/EncoderFallback.cs
+@@ -60,9 +60,11 @@ public virtual void Reset()
+         }
+ 
+         // Internal items to help us figure out what we're doing as far as error messages, etc.
+-        // These help us with our performance and messages internally
++        // These help us with our performance and messages internally.
++        // charStart only shows that the buffer was initialized. Calls racing on one encoder share this buffer,
++        // so it may be another call's; it never addresses memory.
+         internal unsafe char* charStart;
+-        internal unsafe char* charEnd;
++
+         internal EncoderNLS? encoder; // TODO: MAKE ME PRIVATE
+         internal bool setEncoder;
+         internal bool bUsedEncoder;
+@@ -84,10 +86,9 @@ internal unsafe void InternalReset()
+ 
+         // Set the above values
+         // This can't be part of the constructor because EncoderFallbacks would have to know how to implement these.
+-        internal unsafe void InternalInitialize(char* charStart, char* charEnd, EncoderNLS? encoder, bool setEncoder)
++        internal unsafe void InternalInitialize(char* charStart, EncoderNLS? encoder, bool setEncoder)
+         {
+             this.charStart = charStart;
+-            this.charEnd = charEnd;
+             this.encoder = encoder;
+             this.setEncoder = setEncoder;
+             this.bUsedEncoder = false;
+@@ -293,20 +294,30 @@ private Rune GetNextRune()
+         // Note that this could also change the contents of this.encoder, which is the same
+         // object that the caller is using, so the caller could mess up the encoder for us
+         // if they aren't careful.
+-        internal unsafe bool InternalFallback(char ch, ref char* chars)
++        //
++        // charStart and charEnd are the caller's input, which bounds the look ahead for a low surrogate. They aren't
++        // kept in the buffer, where a call racing on the same encoder, or a conversion that Fallback runs on this
++        // thread, could move them.
++        internal unsafe bool InternalFallback(char ch, ref char* chars, char* charStart, char* charEnd)
+         {
+             // Shouldn't have null charStart
+-            Debug.Assert(charStart != null,
++            Debug.Assert(this.charStart != null,
+                 "[EncoderFallback.InternalFallbackBuffer]Fallback buffer is not initialized");
+ 
+             // Get our index, remember chars was preincremented to point at next char, so have to -1
+             int index = (int)(chars - charStart) - 1;
+ 
++            // Callers step back over a char they read before falling back a leftover high surrogate. Racing
++            // calls can hand this one another's leftover and fallback data, so the char it steps back over
++            // may not have come from the input; don't let it point before the input it reads next.
++            if (chars < charStart)
++                chars = charStart;
++
+             // See if it was a high surrogate
+             if (char.IsHighSurrogate(ch))
+             {
+                 // See if there's a low surrogate to go with it
+-                if (chars >= this.charEnd)
++                if (chars >= charEnd)
+                 {
+                     // Nothing left in input buffer
+                     // No input, return 0 if mustflush is false
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Text/Encoding.cs b/src/libraries/System.Private.CoreLib/src/System/Text/Encoding.cs
+index 97282df181b..55db7189dfb 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Text/Encoding.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Text/Encoding.cs
+@@ -1286,7 +1286,7 @@ internal unsafe EncodingCharBuffer(Encoding enc, DecoderNLS? decoder, char* char
+                 // to remember fallbacks between calls (so it should be empty)
+                 Debug.Assert(_fallbackBuffer.Remaining == 0,
+                     "[Encoding.EncodingCharBuffer.EncodingCharBuffer]Expected empty fallback buffer for getchars/charcount");
+-                _fallbackBuffer.InternalInitialize(_bytes, _charEnd);
++                _fallbackBuffer.InternalInitialize(_bytes);
+             }
+ 
+             internal unsafe bool AddChar(char ch, int numBytes)
+@@ -1377,7 +1377,7 @@ internal unsafe bool Fallback(byte[] byteBuffer)
+                 if (_chars is not null)
+                 {
+                     char* pTemp = _chars;
+-                    if (!_fallbackBuffer.InternalFallback(byteBuffer, _bytes, ref _chars))
++                    if (!_fallbackBuffer.InternalFallback(byteBuffer, _bytes, ref _chars, _charEnd))
+                     {
+                         // Throw maybe
+                         _bytes -= byteBuffer.Length;                             // Didn't use how many ever bytes we're falling back
+@@ -1438,7 +1438,7 @@ internal unsafe EncodingByteBuffer(Encoding inEncoding, EncoderNLS? inEncoder,
+                         throw new ArgumentException(SR.Format(SR.Argument_EncoderFallbackNotEmpty,
+                             _encoder.Encoding.EncodingName, _encoder.Fallback!.GetType()));
+                 }
+-                fallbackBuffer.InternalInitialize(_chars, _charEnd, _encoder, _bytes is not null);
++                fallbackBuffer.InternalInitialize(_chars, _encoder, _bytes is not null);
+             }
+ 
+             internal unsafe bool AddByte(byte b, int moreBytesExpected)
+@@ -1499,7 +1499,7 @@ internal unsafe void MovePrevious(bool bThrow)
+             internal unsafe bool Fallback(char charFallback)
+             {
+                 // Do the fallback
+-                return fallbackBuffer.InternalFallback(charFallback, ref _chars);
++                return fallbackBuffer.InternalFallback(charFallback, ref _chars, _charStart, _charEnd);
+             }
+ 
+             internal unsafe bool MoreData =>
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Text/UTF32Encoding.cs b/src/libraries/System.Private.CoreLib/src/System/Text/UTF32Encoding.cs
+index c635e0fab38..32eacfcfd93 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Text/UTF32Encoding.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Text/UTF32Encoding.cs
+@@ -380,7 +380,7 @@ internal override unsafe int GetByteCount(char* chars, int count, EncoderNLS? en
+             }
+ 
+             // Set our internal fallback interesting things.
+-            fallbackBuffer.InternalInitialize(charStart, end, encoder, false);
++            fallbackBuffer.InternalInitialize(charStart, encoder, false);
+ 
+             char ch;
+         TryAgain:
+@@ -422,7 +422,7 @@ internal override unsafe int GetByteCount(char* chars, int count, EncoderNLS? en
+ 
+                     // Do the fallback
+                     charsForFallback = chars;
+-                    fallbackBuffer.InternalFallback(highSurrogate, ref charsForFallback);
++                    fallbackBuffer.InternalFallback(highSurrogate, ref charsForFallback, charStart, end);
+                     chars = charsForFallback;
+ 
+                     // We're going to fallback the old high surrogate.
+@@ -445,7 +445,7 @@ internal override unsafe int GetByteCount(char* chars, int count, EncoderNLS? en
+                 {
+                     // We have a leading low surrogate, do the fallback
+                     charsForFallback = chars;
+-                    fallbackBuffer.InternalFallback(ch, ref charsForFallback);
++                    fallbackBuffer.InternalFallback(ch, ref charsForFallback, charStart, end);
+                     chars = charsForFallback;
+ 
+                     // Try again with fallback buffer
+@@ -461,7 +461,7 @@ internal override unsafe int GetByteCount(char* chars, int count, EncoderNLS? en
+             {
+                 // We have to do the fallback for the lonely high surrogate
+                 charsForFallback = chars;
+-                fallbackBuffer.InternalFallback(highSurrogate, ref charsForFallback);
++                fallbackBuffer.InternalFallback(highSurrogate, ref charsForFallback, charStart, end);
+                 chars = charsForFallback;
+ 
+                 highSurrogate = (char)0;
+@@ -515,7 +515,7 @@ internal override unsafe int GetBytes(char* chars, int charCount,
+             }
+ 
+             // Set our internal fallback interesting things.
+-            fallbackBuffer.InternalInitialize(charStart, charEnd, encoder, true);
++            fallbackBuffer.InternalInitialize(charStart, encoder, true);
+ 
+             char ch;
+         TryAgain:
+@@ -591,7 +591,7 @@ internal override unsafe int GetBytes(char* chars, int charCount,
+ 
+                     // Do the fallback
+                     charsForFallback = chars;
+-                    fallbackBuffer.InternalFallback(highSurrogate, ref charsForFallback);
++                    fallbackBuffer.InternalFallback(highSurrogate, ref charsForFallback, charStart, charEnd);
+                     chars = charsForFallback;
+ 
+                     // We're going to fallback the old high surrogate.
+@@ -614,7 +614,7 @@ internal override unsafe int GetBytes(char* chars, int charCount,
+                 {
+                     // We have a leading low surrogate, do the fallback
+                     charsForFallback = chars;
+-                    fallbackBuffer.InternalFallback(ch, ref charsForFallback);
++                    fallbackBuffer.InternalFallback(ch, ref charsForFallback, charStart, charEnd);
+                     chars = charsForFallback;
+ 
+                     // Try again with fallback buffer
+@@ -659,7 +659,7 @@ internal override unsafe int GetBytes(char* chars, int charCount,
+             {
+                 // We have to do the fallback for the lonely high surrogate
+                 charsForFallback = chars;
+-                fallbackBuffer.InternalFallback(highSurrogate, ref charsForFallback);
++                fallbackBuffer.InternalFallback(highSurrogate, ref charsForFallback, charStart, charEnd);
+                 chars = charsForFallback;
+ 
+                 highSurrogate = (char)0;
+@@ -720,7 +720,7 @@ internal override unsafe int GetCharCount(byte* bytes, int count, DecoderNLS? ba
+             }
+ 
+             // Set our internal fallback interesting things.
+-            fallbackBuffer.InternalInitialize(byteStart, null);
++            fallbackBuffer.InternalInitialize(byteStart);
+ 
+             // Loop through our input, 4 characters at a time!
+             while (bytes < end && charCount >= 0)
+@@ -869,7 +869,7 @@ internal override unsafe int GetChars(byte* bytes, int byteCount,
+             }
+ 
+             // Set our internal fallback interesting things.
+-            fallbackBuffer.InternalInitialize(bytes, chars + charCount);
++            fallbackBuffer.InternalInitialize(bytes);
+ 
+             // Loop through our input, 4 characters at a time!
+             while (bytes < byteEnd)
+@@ -917,7 +917,7 @@ internal override unsafe int GetChars(byte* bytes, int byteCount,
+ 
+                     // Chars won't be updated unless this works.
+                     charsForFallback = chars;
+-                    bool fallbackResult = fallbackBuffer.InternalFallback(fallbackBytes, bytes, ref charsForFallback);
++                    bool fallbackResult = fallbackBuffer.InternalFallback(fallbackBytes, bytes, ref charsForFallback, charEnd);
+                     chars = charsForFallback;
+ 
+                     if (!fallbackResult)
+@@ -1004,7 +1004,7 @@ internal override unsafe int GetChars(byte* bytes, int byteCount,
+                 }
+ 
+                 charsForFallback = chars;
+-                bool fallbackResult = fallbackBuffer.InternalFallback(fallbackBytes, bytes, ref charsForFallback);
++                bool fallbackResult = fallbackBuffer.InternalFallback(fallbackBytes, bytes, ref charsForFallback, charEnd);
+                 chars = charsForFallback;
+ 
+                 if (!fallbackResult)
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Text/UnicodeEncoding.cs b/src/libraries/System.Private.CoreLib/src/System/Text/UnicodeEncoding.cs
+index b43fcff0e6f..6bb99d27c46 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Text/UnicodeEncoding.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Text/UnicodeEncoding.cs
+@@ -382,7 +382,7 @@ internal sealed override unsafe int GetByteCount(char* chars, int count, Encoder
+                         throw new ArgumentException(SR.Format(SR.Argument_EncoderFallbackNotEmpty, this.EncodingName, encoder.Fallback?.GetType()));
+ 
+                     // Set our internal fallback interesting things.
+-                    fallbackBuffer.InternalInitialize(charStart, charEnd, encoder, false);
++                    fallbackBuffer.InternalInitialize(charStart, encoder, false);
+                 }
+             }
+ 
+@@ -504,11 +504,11 @@ internal sealed override unsafe int GetByteCount(char* chars, int count, Encoder
+                                     encoder.FallbackBuffer;
+ 
+                                 // Set our internal fallback interesting things.
+-                                fallbackBuffer.InternalInitialize(charStart, charEnd, encoder, false);
++                                fallbackBuffer.InternalInitialize(charStart, encoder, false);
+                             }
+ 
+                             charsForFallback = chars; // Avoid passing chars by reference to allow it to be enregistered
+-                            fallbackBuffer.InternalFallback(charLeftOver, ref charsForFallback);
++                            fallbackBuffer.InternalFallback(charLeftOver, ref charsForFallback, charStart, charEnd);
+                             chars = charsForFallback;
+ 
+                             // Now no high surrogate left over
+@@ -537,10 +537,10 @@ internal sealed override unsafe int GetByteCount(char* chars, int count, Encoder
+                                 encoder.FallbackBuffer;
+ 
+                             // Set our internal fallback interesting things.
+-                            fallbackBuffer.InternalInitialize(charStart, charEnd, encoder, false);
++                            fallbackBuffer.InternalInitialize(charStart, encoder, false);
+                         }
+                         charsForFallback = chars; // Avoid passing chars by reference to allow it to be en-registered
+-                        fallbackBuffer.InternalFallback(ch, ref charsForFallback);
++                        fallbackBuffer.InternalFallback(ch, ref charsForFallback, charStart, charEnd);
+                         chars = charsForFallback;
+                         continue;
+                     }
+@@ -569,10 +569,10 @@ internal sealed override unsafe int GetByteCount(char* chars, int count, Encoder
+                             encoder.FallbackBuffer;
+ 
+                         // Set our internal fallback interesting things.
+-                        fallbackBuffer.InternalInitialize(charStart, charEnd, encoder, false);
++                        fallbackBuffer.InternalInitialize(charStart, encoder, false);
+                     }
+                     charsForFallback = chars; // Avoid passing chars by reference to allow it to be en-registered
+-                    fallbackBuffer.InternalFallback(charLeftOver, ref charsForFallback);
++                    fallbackBuffer.InternalFallback(charLeftOver, ref charsForFallback, charStart, charEnd);
+                     chars = charsForFallback;
+ 
+                     // Ignore charLeftOver or throw
+@@ -609,10 +609,10 @@ internal sealed override unsafe int GetByteCount(char* chars, int count, Encoder
+                                 encoder.FallbackBuffer;
+ 
+                             // Set our internal fallback interesting things.
+-                            fallbackBuffer.InternalInitialize(charStart, charEnd, encoder, false);
++                            fallbackBuffer.InternalInitialize(charStart, encoder, false);
+                         }
+                         charsForFallback = chars; // Avoid passing chars by reference to allow it to be en-registered
+-                        fallbackBuffer.InternalFallback(charLeftOver, ref charsForFallback);
++                        fallbackBuffer.InternalFallback(charLeftOver, ref charsForFallback, charStart, charEnd);
+                         chars = charsForFallback;
+                         charLeftOver = (char)0;
+                         wasHereBefore = true;
+@@ -665,7 +665,7 @@ internal sealed override unsafe int GetBytes(
+                         throw new ArgumentException(SR.Format(SR.Argument_EncoderFallbackNotEmpty, this.EncodingName, encoder.Fallback?.GetType()));
+ 
+                     // Set our internal fallback interesting things.
+-                    fallbackBuffer.InternalInitialize(charStart, charEnd, encoder, false);
++                    fallbackBuffer.InternalInitialize(charStart, encoder, false);
+                 }
+             }
+ 
+@@ -786,11 +786,11 @@ internal sealed override unsafe int GetBytes(
+                                     encoder.FallbackBuffer;
+ 
+                                 // Set our internal fallback interesting things.
+-                                fallbackBuffer.InternalInitialize(charStart, charEnd, encoder, true);
++                                fallbackBuffer.InternalInitialize(charStart, encoder, true);
+                             }
+ 
+                             charsForFallback = chars; // Avoid passing chars by reference to allow it to be en-registered
+-                            fallbackBuffer.InternalFallback(charLeftOver, ref charsForFallback);
++                            fallbackBuffer.InternalFallback(charLeftOver, ref charsForFallback, charStart, charEnd);
+                             chars = charsForFallback;
+ 
+                             charLeftOver = (char)0;
+@@ -814,11 +814,11 @@ internal sealed override unsafe int GetBytes(
+                                 encoder.FallbackBuffer;
+ 
+                             // Set our internal fallback interesting things.
+-                            fallbackBuffer.InternalInitialize(charStart, charEnd, encoder, true);
++                            fallbackBuffer.InternalInitialize(charStart, encoder, true);
+                         }
+ 
+                         charsForFallback = chars; // Avoid passing chars by reference to allow it to be en-registered
+-                        fallbackBuffer.InternalFallback(ch, ref charsForFallback);
++                        fallbackBuffer.InternalFallback(ch, ref charsForFallback, charStart, charEnd);
+                         chars = charsForFallback;
+                         continue;
+                     }
+@@ -883,11 +883,11 @@ internal sealed override unsafe int GetBytes(
+                             encoder.FallbackBuffer;
+ 
+                         // Set our internal fallback interesting things.
+-                        fallbackBuffer.InternalInitialize(charStart, charEnd, encoder, true);
++                        fallbackBuffer.InternalInitialize(charStart, encoder, true);
+                     }
+ 
+                     charsForFallback = chars; // Avoid passing chars by reference to allow it to be en-registered
+-                    fallbackBuffer.InternalFallback(charLeftOver, ref charsForFallback);
++                    fallbackBuffer.InternalFallback(charLeftOver, ref charsForFallback, charStart, charEnd);
+                     chars = charsForFallback;
+ 
+                     // Ignore charLeftOver or throw
+@@ -948,12 +948,12 @@ internal sealed override unsafe int GetBytes(
+                                 encoder.FallbackBuffer;
+ 
+                             // Set our internal fallback interesting things.
+-                            fallbackBuffer.InternalInitialize(charStart, charEnd, encoder, true);
++                            fallbackBuffer.InternalInitialize(charStart, encoder, true);
+                         }
+ 
+                         // If we're not flushing, that'll remember the left over character.
+                         charsForFallback = chars; // Avoid passing chars by reference to allow it to be en-registered
+-                        fallbackBuffer.InternalFallback(charLeftOver, ref charsForFallback);
++                        fallbackBuffer.InternalFallback(charLeftOver, ref charsForFallback, charStart, charEnd);
+                         chars = charsForFallback;
+ 
+                         charLeftOver = (char)0;
+@@ -1147,7 +1147,7 @@ internal sealed override unsafe int GetCharCount(byte* bytes, int count, Decoder
+                                     decoder.FallbackBuffer;
+ 
+                                 // Set our internal fallback interesting things.
+-                                fallbackBuffer.InternalInitialize(byteStart, null);
++                                fallbackBuffer.InternalInitialize(byteStart);
+                             }
+ 
+                             // Get fallback.
+@@ -1185,7 +1185,7 @@ internal sealed override unsafe int GetCharCount(byte* bytes, int count, Decoder
+                                 decoder.FallbackBuffer;
+ 
+                             // Set our internal fallback interesting things.
+-                            fallbackBuffer.InternalInitialize(byteStart, null);
++                            fallbackBuffer.InternalInitialize(byteStart);
+                         }
+ 
+                         charCount += fallbackBuffer.InternalFallback(byteBuffer, bytes);
+@@ -1221,7 +1221,7 @@ internal sealed override unsafe int GetCharCount(byte* bytes, int count, Decoder
+                             decoder.FallbackBuffer;
+ 
+                         // Set our internal fallback interesting things.
+-                        fallbackBuffer.InternalInitialize(byteStart, null);
++                        fallbackBuffer.InternalInitialize(byteStart);
+                     }
+ 
+                     // Already subtracted high surrogate
+@@ -1258,7 +1258,7 @@ internal sealed override unsafe int GetCharCount(byte* bytes, int count, Decoder
+                             decoder.FallbackBuffer;
+ 
+                         // Set our internal fallback interesting things.
+-                        fallbackBuffer.InternalInitialize(byteStart, null);
++                        fallbackBuffer.InternalInitialize(byteStart);
+                     }
+ 
+                     charCount += fallbackBuffer.InternalFallback(byteBuffer, bytes);
+@@ -1275,7 +1275,7 @@ internal sealed override unsafe int GetCharCount(byte* bytes, int count, Decoder
+                             decoder.FallbackBuffer;
+ 
+                         // Set our internal fallback interesting things.
+-                        fallbackBuffer.InternalInitialize(byteStart, null);
++                        fallbackBuffer.InternalInitialize(byteStart);
+                     }
+ 
+                     // No hanging odd bytes allowed if must flush
+@@ -1459,11 +1459,11 @@ internal sealed override unsafe int GetChars(
+                                     decoder.FallbackBuffer;
+ 
+                                 // Set our internal fallback interesting things.
+-                                fallbackBuffer.InternalInitialize(byteStart, charEnd);
++                                fallbackBuffer.InternalInitialize(byteStart);
+                             }
+ 
+                             charsForFallback = chars; // Avoid passing chars by reference to allow it to be en-registered
+-                            bool fallbackResult = fallbackBuffer.InternalFallback(byteBuffer, bytes, ref charsForFallback);
++                            bool fallbackResult = fallbackBuffer.InternalFallback(byteBuffer, bytes, ref charsForFallback, charEnd);
+                             chars = charsForFallback;
+ 
+                             if (!fallbackResult)
+@@ -1508,11 +1508,11 @@ internal sealed override unsafe int GetChars(
+                                 decoder.FallbackBuffer;
+ 
+                             // Set our internal fallback interesting things.
+-                            fallbackBuffer.InternalInitialize(byteStart, charEnd);
++                            fallbackBuffer.InternalInitialize(byteStart);
+                         }
+ 
+                         charsForFallback = chars; // Avoid passing chars by reference to allow it to be en-registered
+-                        bool fallbackResult = fallbackBuffer.InternalFallback(byteBuffer, bytes, ref charsForFallback);
++                        bool fallbackResult = fallbackBuffer.InternalFallback(byteBuffer, bytes, ref charsForFallback, charEnd);
+                         chars = charsForFallback;
+ 
+                         if (!fallbackResult)
+@@ -1567,11 +1567,11 @@ internal sealed override unsafe int GetChars(
+                             decoder.FallbackBuffer;
+ 
+                         // Set our internal fallback interesting things.
+-                        fallbackBuffer.InternalInitialize(byteStart, charEnd);
++                        fallbackBuffer.InternalInitialize(byteStart);
+                     }
+ 
+                     charsForFallback = chars; // Avoid passing chars by reference to allow it to be en-registered
+-                    bool fallbackResult = fallbackBuffer.InternalFallback(byteBuffer, bytes, ref charsForFallback);
++                    bool fallbackResult = fallbackBuffer.InternalFallback(byteBuffer, bytes, ref charsForFallback, charEnd);
+                     chars = charsForFallback;
+ 
+                     if (!fallbackResult)
+@@ -1629,11 +1629,11 @@ internal sealed override unsafe int GetChars(
+                             decoder.FallbackBuffer;
+ 
+                         // Set our internal fallback interesting things.
+-                        fallbackBuffer.InternalInitialize(byteStart, charEnd);
++                        fallbackBuffer.InternalInitialize(byteStart);
+                     }
+ 
+                     charsForFallback = chars; // Avoid passing chars by reference to allow it to be en-registered
+-                    bool fallbackResult = fallbackBuffer.InternalFallback(byteBuffer, bytes, ref charsForFallback);
++                    bool fallbackResult = fallbackBuffer.InternalFallback(byteBuffer, bytes, ref charsForFallback, charEnd);
+                     chars = charsForFallback;
+ 
+                     if (!fallbackResult)
+@@ -1667,12 +1667,12 @@ internal sealed override unsafe int GetChars(
+                             decoder.FallbackBuffer;
+ 
+                         // Set our internal fallback interesting things.
+-                        fallbackBuffer.InternalInitialize(byteStart, charEnd);
++                        fallbackBuffer.InternalInitialize(byteStart);
+                     }
+ 
+                     // No hanging odd bytes allowed if must flush
+                     charsForFallback = chars; // Avoid passing chars by reference to allow it to be en-registered
+-                    bool fallbackResult = fallbackBuffer.InternalFallback([unchecked((byte)lastByte)], bytes, ref charsForFallback);
++                    bool fallbackResult = fallbackBuffer.InternalFallback([unchecked((byte)lastByte)], bytes, ref charsForFallback, charEnd);
+                     chars = charsForFallback;
+ 
+                     if (!fallbackResult)

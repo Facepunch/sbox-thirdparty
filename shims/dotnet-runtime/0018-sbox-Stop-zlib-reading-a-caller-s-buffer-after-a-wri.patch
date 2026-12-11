@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 17:51:48 +0000
+Subject: sbox: Stop zlib reading a caller's buffer after a write returns
+
+A synchronous Write handed zlib a pointer into the caller's span, valid
+only while it was fixed. When the base stream threw, the pointer stayed
+with zlib, and the next Write, Flush or Dispose compressed whatever then
+lay at that address: memory the GC may have moved, a stack frame long
+gone, or an array a copy loop had returned to the pool and other code had
+rented. A faulted WriteAsync kept the caller's memory pinned and read it
+the same way after the caller had it back. Racing writes could also leave
+one call's input with zlib after that call returned.
+
+Each write now drops whatever input zlib still has before it returns,
+under the lock that native calls hold, so a deflate call on another
+thread reading it finishes first. Replacing input releases the old pin.
+
+DeflateStreamFaultedWriteTests has the base stream throw during a Write
+and WriteAsync of a pinned array, overwrites the array once the call has
+returned, then writes again and disposes. The output must not contain the
+overwritten bytes. On stock the next Write compresses the rest of the
+array as it now is.
+---
+ .../Compression/DeflateZLib/DeflateStream.cs  |  22 +++-
+ .../IO/Compression/DeflateZLib/Deflater.cs    |  22 ++++
+ .../tests/DeflateStreamFaultedWriteTests.cs   | 102 ++++++++++++++++++
+ .../tests/System.IO.Compression.Tests.csproj  |   1 +
+ 4 files changed, 144 insertions(+), 3 deletions(-)
+ create mode 100644 src/libraries/System.IO.Compression/tests/DeflateStreamFaultedWriteTests.cs
+
+diff --git a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
+index d9bd58af36a..7a55cde17aa 100644
+--- a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
++++ b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
+@@ -721,7 +721,16 @@ internal void WriteCore(ReadOnlySpan<byte> buffer)
+                     fixed (byte* bufferPtr = &MemoryMarshal.GetReference(buffer))
+                     {
+                         _deflater.SetInput(bufferPtr, buffer.Length);
+-                        WriteDeflaterOutput();
++                        try
++                        {
++                            WriteDeflaterOutput();
++                        }
++                        finally
++                        {
++                            // The pointer is only good while the buffer is fixed. Whatever the base stream threw
++                            // before zlib took in, and whatever another thread fed in meanwhile, is dropped.
++                            _deflater.ReleaseInput();
++                        }
+                     }
+                 }
+             }
+@@ -997,8 +1006,15 @@ async ValueTask Core(ReadOnlyMemory<byte> buffer, CancellationToken cancellation
+                         // Pass new bytes through deflater
+                         Debug.Assert(_deflater != null);
+                         _deflater.SetInput(buffer);
+-
+-                        await WriteDeflaterOutputAsync(cancellationToken).ConfigureAwait(false);
++                        try
++                        {
++                            await WriteDeflaterOutputAsync(cancellationToken).ConfigureAwait(false);
++                        }
++                        finally
++                        {
++                            // The caller gets its memory back when this completes, so zlib lets go of it
++                            _deflater.ReleaseInput();
++                        }
+                     }
+                     finally
+                     {
+diff --git a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Deflater.cs b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Deflater.cs
+index de1cf6f7615..20de4344cd5 100644
+--- a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Deflater.cs
++++ b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Deflater.cs
+@@ -3,6 +3,7 @@
+ 
+ using System.Buffers;
+ using System.Diagnostics;
++using System.Threading;
+ 
+ using ZErrorCode = System.IO.Compression.ZLibNative.ErrorCode;
+ using ZFlushCode = System.IO.Compression.ZLibNative.FlushCode;
+@@ -17,6 +18,7 @@ internal sealed class Deflater : IDisposable
+         private readonly ZLibNative.ZLibStreamHandle _zlibStream;
+         private MemoryHandle _inputBufferHandle;
+         private bool _isDisposed;
++        private bool _inputSet;                 // Whether zlib has a caller's input; only changes under SyncLock
+         private const int minWindowBits = -15;  // WindowBits must be between -8..-15 to write no header, 8..15 for a
+         private const int maxWindowBits = 31;   // zlib header, or 24..31 for a GZip header
+ 
+@@ -67,13 +69,17 @@ internal unsafe void SetInput(ReadOnlyMemory<byte> inputBuffer)
+ 
+             lock (SyncLock)
+             {
++                // Input set by a racing call is replaced, so its pin goes too
++                _inputBufferHandle.Dispose();
+                 _inputBufferHandle = inputBuffer.Pin();
+ 
+                 _zlibStream.NextIn = (IntPtr)_inputBufferHandle.Pointer;
+                 _zlibStream.AvailIn = (uint)inputBuffer.Length;
++                _inputSet = true;
+             }
+         }
+ 
++        // The caller keeps the buffer fixed until it calls ReleaseInput
+         internal unsafe void SetInput(byte* inputBufferPtr, int count)
+         {
+             Debug.Assert(NeedsInput(), "We have something left in previous input!");
+@@ -82,8 +88,23 @@ internal unsafe void SetInput(byte* inputBufferPtr, int count)
+ 
+             lock (SyncLock)
+             {
++                _inputBufferHandle.Dispose();
+                 _zlibStream.NextIn = (IntPtr)inputBufferPtr;
+                 _zlibStream.AvailIn = (uint)count;
++                _inputSet = true;
++            }
++        }
++
++        /// <summary>
++        /// Drops any input zlib hasn't consumed, once a deflate call that may be reading it has returned,
++        /// so zlib never reads a buffer after its caller gets it back.
++        /// </summary>
++        internal void ReleaseInput()
++        {
++            // Input that was used up has been let go under the lock already, after the last call that read it
++            if (Volatile.Read(ref _inputSet))
++            {
++                DeallocateInputBufferHandle(resetStreamHandle: true);
+             }
+         }
+ 
+@@ -161,6 +182,7 @@ private void DeallocateInputBufferHandle(bool resetStreamHandle)
+                 {
+                     _zlibStream.AvailIn = 0;
+                     _zlibStream.NextIn = ZLibNative.ZNullPtr;
++                    _inputSet = false;
+                 }
+ 
+                 _inputBufferHandle.Dispose();
+diff --git a/src/libraries/System.IO.Compression/tests/DeflateStreamFaultedWriteTests.cs b/src/libraries/System.IO.Compression/tests/DeflateStreamFaultedWriteTests.cs
+new file mode 100644
+index 00000000000..12e86aea24c
+--- /dev/null
++++ b/src/libraries/System.IO.Compression/tests/DeflateStreamFaultedWriteTests.cs
+@@ -0,0 +1,102 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.Threading.Tasks;
++using Xunit;
++
++namespace System.IO.Compression.Tests
++{
++    public static class DeflateStreamFaultedWriteTests
++    {
++        // A write whose base stream throws returns with input zlib hasn't taken in yet. That input is the caller's memory,
++        // which is the caller's again once the write returns: nothing the stream does later may read it.
++
++        private const byte Overwritten = 0xEE;
++
++        // Keeps what it's given, and throws after the write it's told to fail on
++        private sealed class FaultingStream : Stream
++        {
++            public readonly MemoryStream Written = new MemoryStream();
++            public int FailOnWrite;
++            private int _writes;
++
++            public override void Write(byte[] buffer, int offset, int count)
++            {
++                Written.Write(buffer, offset, count);
++                if (++_writes == FailOnWrite)
++                {
++                    throw new IOException("The base stream failed.");
++                }
++            }
++
++            public override bool CanRead => false;
++            public override bool CanSeek => false;
++            public override bool CanWrite => true;
++            public override long Length => throw new NotSupportedException();
++            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
++            public override void Flush() { }
++            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
++            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
++            public override void SetLength(long value) => throw new NotSupportedException();
++        }
++
++        // Compresses to several of the stream's buffers, none of the bytes the caller overwrites with
++        private static void Fill(byte[] data)
++        {
++            var random = new Random(42);
++            for (int i = 0; i < data.Length; i++)
++            {
++                data[i] = (byte)(i / 37 % 5 == 0 ? random.Next(0x80) : i % 61);
++            }
++        }
++
++        [Theory]
++        [InlineData(false)]
++        [InlineData(true)]
++        public static async Task Write_ThatFaults_LeavesNoInputToReadLater(bool async)
++        {
++            // Pinned, so a read through a pointer kept past the write finds the overwritten bytes rather than wherever
++            // a compacting GC put the array
++            byte[] first = GC.AllocateArray<byte>(256 * 1024, pinned: true);
++            Fill(first);
++            byte[] second = new byte[1000];
++            Fill(second);
++
++            var faulting = new FaultingStream { FailOnWrite = 2 };
++            var deflate = new DeflateStream(faulting, CompressionLevel.Optimal, leaveOpen: true);
++
++            if (async)
++            {
++                await Assert.ThrowsAsync<IOException>(() => deflate.WriteAsync(first, 0, first.Length));
++            }
++            else
++            {
++                Assert.Throws<IOException>(() => deflate.Write(first, 0, first.Length));
++            }
++
++            first.AsSpan().Fill(Overwritten);
++
++            if (async)
++            {
++                await deflate.WriteAsync(second, 0, second.Length);
++                await deflate.DisposeAsync();
++            }
++            else
++            {
++                deflate.Write(second, 0, second.Length);
++                deflate.Dispose();
++            }
++
++            // The base stream kept every byte it was given, so all of it decompresses
++            var decompressed = new MemoryStream();
++            using (var inflate = new DeflateStream(new MemoryStream(faulting.Written.ToArray()), CompressionMode.Decompress))
++            {
++                inflate.CopyTo(decompressed);
++            }
++
++            byte[] result = decompressed.ToArray();
++            Assert.True(result.AsSpan().IndexOf(Overwritten) < 0, "The stream compressed bytes the caller wrote to its buffer after the faulted write returned");
++            Assert.True(result.AsSpan().EndsWith(second), "The write after the fault didn't get through");
++        }
++    }
++}
+diff --git a/src/libraries/System.IO.Compression/tests/System.IO.Compression.Tests.csproj b/src/libraries/System.IO.Compression/tests/System.IO.Compression.Tests.csproj
+index 8303afb8422..543c4cc93a5 100644
+--- a/src/libraries/System.IO.Compression/tests/System.IO.Compression.Tests.csproj
++++ b/src/libraries/System.IO.Compression/tests/System.IO.Compression.Tests.csproj
+@@ -19,6 +19,7 @@
+     <Compile Include="CompressionStreamUnitTests.Deflate.cs" />
+     <Compile Include="DeflateStreamDisposeRaceTests.cs" />
+     <Compile Include="CompressionStreamUnitTests.Gzip.cs" />
++    <Compile Include="DeflateStreamFaultedWriteTests.cs" />
+     <Compile Include="ZipCryptoStreamConformanceTests.cs" />
+     <Compile Include="WinZipAesStreamConformanceTests.cs" />
+     <Compile Include="ZipCryptoStreamWrappedConformanceTests.cs" />

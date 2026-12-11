@@ -17,12 +17,33 @@ One deviation from verbatim: Satori's vm/threads.cpp carries an editor
 reformat of the whole file (480+/477-). Only its two functional hunks
 (JIT_CheckedWriteBarrier joins the patched barrier set on AMD64 under
 FEATURE_SATORI_GC) are taken here, so the file does not churn.
+
+With DOTNET_GCName=clrgc.dll (or System.GC.Name) the runtime failed at
+startup with 0x80131506 and an access violation, and a stock clrgc.dll
+through DOTNET_GCPath passed the version check and then crashed: Satori
+inserts members into IGCHeap without bumping GC_INTERFACE_MAJOR_VERSION,
+the loader checks only that, and the clrgc and clrgcexp the build ships
+are Satori itself built standalone. A machine with one of those settings,
+which are usually set for other .NET apps, couldn't start the engine.
+
+Under FEATURE_SATORI_GC the runtime now ignores GCName and GCPath and
+starts its built-in collector. Refusing to start was the alternative, but
+no external GC can work here, a standalone Satori included: the write
+barriers, allocation helpers and handle code call into the collector
+linked into coreclr. So the settings can never be honoured, and ignoring
+them keeps the engine starting on such machines. GC_INTERFACE_MAJOR_VERSION
+goes to 6 for the inserted members, so a loader that does check it
+refuses an older GC. clrdefinitions.cmake sets FEATURE_SATORI_GC as a CMake
+variable too, and gc/CMakeLists.txt skips the clrgc and clrgcexp targets
+and their installs with it: the runtime archive and runtime pack no longer
+carry clrgc/clrgcexp (.dll, lib*.so, lib*.dylib). Upstream Satori builds
+and ships them unchanged, without using them.
 ---
  src/coreclr/CMakeLists.txt                    |    7 +
- src/coreclr/clrdefinitions.cmake              |    9 +-
+ src/coreclr/clrdefinitions.cmake              |   10 +-
  src/coreclr/debug/daccess/request.cpp         |    8 +-
  .../dlls/mscoree/coreclr/CMakeLists.txt       |    1 +
- src/coreclr/gc/CMakeLists.txt                 |   44 +-
+ src/coreclr/gc/CMakeLists.txt                 |   50 +-
  src/coreclr/gc/env/etmdummy.h                 |    1 +
  src/coreclr/gc/env/gcenv.base.h               |    2 +-
  src/coreclr/gc/env/gcenv.ee.h                 |    4 +-
@@ -40,7 +61,7 @@ FEATURE_SATORI_GC) are taken here, so the file does not churn.
  src/coreclr/gc/gchandletable.cpp              |   21 +
  src/coreclr/gc/gcimpl.h                       |    4 +
  src/coreclr/gc/gcinterface.ee.h               |   18 +
- src/coreclr/gc/gcinterface.h                  |   25 +-
+ src/coreclr/gc/gcinterface.h                  |   28 +-
  src/coreclr/gc/gcload.cpp                     |    7 +
  src/coreclr/gc/gcscan.cpp                     |   23 +-
  src/coreclr/gc/gcscan.h                       |   18 +
@@ -93,7 +114,7 @@ FEATURE_SATORI_GC) are taken here, so the file does not churn.
  src/coreclr/vm/exceptionhandling.cpp          |    5 +
  src/coreclr/vm/frozenobjectheap.cpp           |   29 +-
  src/coreclr/vm/gcenv.ee.cpp                   |   93 ++
- src/coreclr/vm/gcheaputilities.cpp            |    9 +
+ src/coreclr/vm/gcheaputilities.cpp            |   22 +
  src/coreclr/vm/gcheaputilities.h              |   18 +-
  src/coreclr/vm/gchelpers.cpp                  |  150 ++-
  src/coreclr/vm/gchelpers.h                    |    6 +
@@ -113,7 +134,7 @@ FEATURE_SATORI_GC) are taken here, so the file does not churn.
  src/coreclr/vm/wks/CMakeLists.txt             |    9 +
  src/coreclr/vm/writebarriermanager.cpp        |  445 ++++++-
  src/coreclr/vm/writebarriermanager.h          |   23 +
- 95 files changed, 9951 insertions(+), 151 deletions(-)
+ 95 files changed, 9971 insertions(+), 154 deletions(-)
  create mode 100644 src/coreclr/inc/forcedgcholder.h
  create mode 100644 src/coreclr/inc/satoriconstants.h
 
@@ -136,10 +157,10 @@ index 483f6caee6a..434370ff483 100644
  
  #-----------------------------------------
 diff --git a/src/coreclr/clrdefinitions.cmake b/src/coreclr/clrdefinitions.cmake
-index 8584b8852dc..c24bcc29e33 100644
+index 8584b8852dc..fdf8e87224a 100644
 --- a/src/coreclr/clrdefinitions.cmake
 +++ b/src/coreclr/clrdefinitions.cmake
-@@ -188,10 +188,15 @@ endif (CLR_CMAKE_HOST_UNIX AND CLR_CMAKE_TARGET_UNIX)
+@@ -188,10 +188,16 @@ endif (CLR_CMAKE_HOST_UNIX AND CLR_CMAKE_TARGET_UNIX)
  if (FEATURE_ENABLE_NO_ADDRESS_SPACE_RANDOMIZATION)
    add_definitions(-DFEATURE_ENABLE_NO_ADDRESS_SPACE_RANDOMIZATION)
  endif(FEATURE_ENABLE_NO_ADDRESS_SPACE_RANDOMIZATION)
@@ -151,6 +172,7 @@ index 8584b8852dc..c24bcc29e33 100644
 +endif(NOT CLR_CMAKE_HOST_ANDROID AND NOT CLR_CMAKE_TARGET_ARCH_WASM AND NOT CLR_CMAKE_TARGET_APPLE_MOBILE)
 +
 +if (NOT CLR_CMAKE_TARGET_ARCH_WASM)
++  set(FEATURE_SATORI_GC 1)
 +  add_definitions(-DFEATURE_SATORI_GC)
 +  add_definitions(-DFEATURE_SATORI_EXTERNAL_OBJECTS)
 +endif(NOT CLR_CMAKE_TARGET_ARCH_WASM)
@@ -192,7 +214,7 @@ index d510519874a..b89dfe5d22f 100644
  endif(CLR_CMAKE_TARGET_WIN32)
  
 diff --git a/src/coreclr/gc/CMakeLists.txt b/src/coreclr/gc/CMakeLists.txt
-index 32eb0a81d14..9fced8d3fd7 100644
+index 32eb0a81d14..d9e74dbcec1 100644
 --- a/src/coreclr/gc/CMakeLists.txt
 +++ b/src/coreclr/gc/CMakeLists.txt
 @@ -19,7 +19,26 @@ set(GC_SOURCES
@@ -260,6 +282,23 @@ index 32eb0a81d14..9fced8d3fd7 100644
      advapi32.lib)
  endif(CLR_CMAKE_HOST_WIN32)
  
+@@ -125,7 +167,9 @@ set(GC_WKS_SVR_SOURCES
+   plan_phase.cpp
+   regions_segments.cpp)
+ 
+-if(FEATURE_STANDALONE_GC)
++# No standalone GC (clrgc, clrgcexp) with Satori: these sources would build Satori again as a
++# separate heap the runtime's barriers know nothing of, and the runtime ignores GCName/GCPath.
++if(FEATURE_STANDALONE_GC AND NOT FEATURE_SATORI_GC)
+   if (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
+     set(BUILD_EXP_GC 1)
+   endif()
+@@ -203,4 +247,4 @@ if(FEATURE_STANDALONE_GC)
+   if (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
+     install_clr(TARGETS clrgcexp DESTINATIONS . sharedFramework COMPONENT runtime)
+   endif (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
+-endif(FEATURE_STANDALONE_GC)
++endif(FEATURE_STANDALONE_GC AND NOT FEATURE_SATORI_GC)
 diff --git a/src/coreclr/gc/env/etmdummy.h b/src/coreclr/gc/env/etmdummy.h
 index f13c5723bb5..63c9a0757bd 100644
 --- a/src/coreclr/gc/env/etmdummy.h
@@ -1607,10 +1646,20 @@ index 0dc2be60994..bba936d7630 100644
      // instance is associated with this thread.
      //
 diff --git a/src/coreclr/gc/gcinterface.h b/src/coreclr/gc/gcinterface.h
-index 8a16b9b7d60..a8a95a7ef24 100644
+index 8a16b9b7d60..6ee26b385ca 100644
 --- a/src/coreclr/gc/gcinterface.h
 +++ b/src/coreclr/gc/gcinterface.h
-@@ -15,7 +15,8 @@
+@@ -6,7 +6,8 @@
+ 
+ // The major version of the IGCHeap interface. Breaking changes to this interface
+ // require bumps in the major version number.
+-#define GC_INTERFACE_MAJOR_VERSION 5
++// 6 - IGCHeap::GetTotalAllocatedBytesPrecise and IGCHeap::BulkMoveWithWriteBarrier (Satori)
++#define GC_INTERFACE_MAJOR_VERSION 6
+ 
+ // The minor version of the IGCHeap interface. Non-breaking changes are required
+ // to bump the minor version number. GCs and EEs with minor version number
+@@ -15,7 +16,8 @@
  
  // The major version of the IGCToCLR interface. Breaking changes to this interface
  // require bumps in the major version number.
@@ -1620,7 +1669,7 @@ index 8a16b9b7d60..a8a95a7ef24 100644
  
  struct ScanContext;
  struct gc_alloc_context;
-@@ -52,7 +53,11 @@ enum class WriteBarrierOp
+@@ -52,7 +54,11 @@ enum class WriteBarrierOp
      StompEphemeral,
      Initialize,
      SwitchToWriteWatch,
@@ -1633,7 +1682,7 @@ index 8a16b9b7d60..a8a95a7ef24 100644
  };
  
  // Arguments to GCToEEInterface::StompWriteBarrier
-@@ -113,6 +118,12 @@ struct WriteBarrierParameters
+@@ -113,6 +119,12 @@ struct WriteBarrierParameters
  
      // whether to use the more precise but slower write barrier
      bool region_use_bitwise_write_barrier;
@@ -1646,7 +1695,7 @@ index 8a16b9b7d60..a8a95a7ef24 100644
  };
  
  struct FinalizerWorkItem
-@@ -561,7 +572,8 @@ typedef enum
+@@ -561,7 +573,8 @@ typedef enum
  {
      GC_HEAP_INVALID = 0,
      GC_HEAP_WKS     = 1,
@@ -1656,7 +1705,7 @@ index 8a16b9b7d60..a8a95a7ef24 100644
  } GCHeapType;
  
  typedef bool (* walk_fn)(Object*, void*);
-@@ -821,6 +833,10 @@ public:
+@@ -821,6 +834,10 @@ public:
  
      virtual uint64_t GetTotalAllocatedBytes() PURE_VIRTUAL
  
@@ -1667,7 +1716,7 @@ index 8a16b9b7d60..a8a95a7ef24 100644
      // Forces a garbage collection of the given generation. Also used extensively
      // throughout the VM.
      virtual HRESULT GarbageCollect(int generation = -1, bool low_memory_p = false, int mode = collection_blocking) PURE_VIRTUAL
-@@ -838,6 +854,8 @@ public:
+@@ -838,6 +855,8 @@ public:
  
      virtual size_t GetLastGCGenerationSize(int gen) PURE_VIRTUAL
  
@@ -1676,7 +1725,7 @@ index 8a16b9b7d60..a8a95a7ef24 100644
      /*
      ===========================================================================
      Miscellaneous routines used by the VM.
-@@ -1098,6 +1116,7 @@ enum GC_ALLOC_FLAGS
+@@ -1098,6 +1117,7 @@ enum GC_ALLOC_FLAGS
      GC_ALLOC_ZEROING_OPTIONAL   = 16,
      GC_ALLOC_LARGE_OBJECT_HEAP  = 32,
      GC_ALLOC_PINNED_OBJECT_HEAP = 64,
@@ -11280,7 +11329,7 @@ index 14f7572a09c..92c79286a89 100644
          assert(!"unknown WriteBarrierOp enum");
      }
 diff --git a/src/coreclr/vm/gcheaputilities.cpp b/src/coreclr/vm/gcheaputilities.cpp
-index e86508ab207..ccaa2431516 100644
+index e86508ab207..57312fff5a8 100644
 --- a/src/coreclr/vm/gcheaputilities.cpp
 +++ b/src/coreclr/vm/gcheaputilities.cpp
 @@ -39,6 +39,10 @@ GPTR_IMPL(GcDacVars, g_gcDacGlobals);
@@ -11313,6 +11362,26 @@ index e86508ab207..ccaa2431516 100644
  #endif
  
      // we should only call this once on startup. Attempting to load a GC
+@@ -397,6 +406,19 @@ HRESULT GCHeapUtilities::LoadAndInitialize()
+     LPCWSTR standaloneGCPath = Configuration::GetKnobStringValue(W("System.GC.Path"), CLRConfig::EXTERNAL_GCPath);
+     g_gc_dac_vars.major_version_number = GC_INTERFACE_MAJOR_VERSION;
+     g_gc_dac_vars.minor_version_number = GC_INTERFACE_MINOR_VERSION;
++#ifdef FEATURE_SATORI_GC
++    // The write barriers, allocation helpers and handle code are built against the Satori collector
++    // linked into this module and call into it directly, so no other GC can run under this runtime,
++    // not even a standalone build of Satori (it would be a second heap the barriers know nothing of).
++    // These settings are usually machine- or user-wide, meant for other .NET apps, so ignore them
++    // rather than fail to start.
++    if (standaloneGCName || standaloneGCPath)
++    {
++        LOG((LF_GC, LL_WARNING, "GCName/GCPath ignored: this runtime runs only its built-in Satori GC\n"));
++        standaloneGCName = nullptr;
++        standaloneGCPath = nullptr;
++    }
++#endif // FEATURE_SATORI_GC
+     if (!standaloneGCName && !standaloneGCPath)
+     {
+         return InitializeDefaultGC();
 diff --git a/src/coreclr/vm/gcheaputilities.h b/src/coreclr/vm/gcheaputilities.h
 index 7215d0ce189..ce7c23e3fd5 100644
 --- a/src/coreclr/vm/gcheaputilities.h

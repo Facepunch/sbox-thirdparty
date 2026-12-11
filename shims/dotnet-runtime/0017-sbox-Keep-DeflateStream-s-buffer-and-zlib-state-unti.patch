@@ -14,12 +14,58 @@ Every operation that uses the buffer, the inflater or the deflater now
 counts itself in, Dispose included. Dispose marks the stream disposed
 after it purges, no operation starts after that, and whichever of them
 finishes last releases zlib's state and returns the buffer, once.
+
+Inflater.InflateVerified (stock code) read _currentInflatedCount in the
+check against the uncompressed size and again to work out the room it
+gives zlib. Reads racing on one stream with a known size, what
+ZipArchiveEntry.Open gives, add to the count in between, and when the
+data runs past a size the archive understates, the second read can be
+past the size: the length goes negative and zlib gets 4 GB of room
+behind the caller's buffer. Tier-0 code loads it twice, and nothing stops
+optimized code from doing so. It is now read once into a local.
+
+DeflateStreamDisposeRaceTests checks what that change fixed: with a Read
+blocked in its base stream, Dispose on another thread doesn't hand the
+buffer the base stream is filling back to ArrayPool<byte>.Shared, and the
+Read then fails with ObjectDisposedException. On stock the next Rent on
+the disposing thread returns that very buffer and the Read throws
+NullReferenceException.
+
+When a gzip member ended, ReadOutput checked outside the inflater's lock
+that input was left and pinned, and ResetStreamForLeftoverInput then took
+the lock, reloaded NextIn and read the byte it pointed at without checking
+again (stock code). A read racing on the same GZipStream could use the
+input up or let go of it in between: NextIn then pointed just past the
+input, a native read out of range of the pinned buffer, or was null.
+
+ReadOutput now leaves the decision to ResetStreamForLeftoverInput, which
+checks under the lock that input is left and pinned before reading it, and
+reports the stream finished otherwise, as ReadOutput did. Without a racing
+read the outcome is the same as before.
+
+The race window has no call out of the inflater, so no base stream can hold
+a read in it. InflaterLeftoverInputTests puts an inflater in the two states
+a racing read leaves (input used up with NextIn at its end, followed in the
+array by gzip header bytes; input let go, NextIn null) and calls the check:
+before, it reads past the input and resets for a member that isn't there,
+or throws NullReferenceException; now it finds no input.
+
+DeflateStream.Dispose's comment said only the first Dispose purges. Every
+Dispose that enters before one of them sets DisposedFlag purges; the flag is
+idempotent and each leaves as an operation, so the resources are still
+released once. The comment now says so.
 ---
- .../Compression/DeflateZLib/DeflateStream.cs  | 418 ++++++++++++------
- 1 file changed, 289 insertions(+), 129 deletions(-)
+ .../Compression/DeflateZLib/DeflateStream.cs  | 421 ++++++++++++------
+ .../IO/Compression/DeflateZLib/Inflater.cs    |  26 +-
+ .../tests/DeflateStreamDisposeRaceTests.cs    | 108 +++++
+ .../tests/InflaterLeftoverInputTests.cs       | 109 +++++
+ .../tests/System.IO.Compression.Tests.csproj  |   2 +
+ 5 files changed, 525 insertions(+), 141 deletions(-)
+ create mode 100644 src/libraries/System.IO.Compression/tests/DeflateStreamDisposeRaceTests.cs
+ create mode 100644 src/libraries/System.IO.Compression/tests/InflaterLeftoverInputTests.cs
 
 diff --git a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
-index 335a57b90fb..646b73058f4 100644
+index 335a57b90fb..d9bd58af36a 100644
 --- a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
 +++ b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
 @@ -24,6 +24,13 @@ public partial class DeflateStream : Stream
@@ -432,12 +478,15 @@ index 335a57b90fb..646b73058f4 100644
          }
  
          private void WriteDeflaterOutput()
-@@ -709,9 +851,15 @@ private void TryRewindStream(Stream stream)
+@@ -709,9 +851,18 @@ private void TryRewindStream(Stream stream)
  
          protected override void Dispose(bool disposing)
          {
 +            // Disposal is an operation too, so that a racing Dispose can't release what this one is purging through.
-+            // Only the first one in gets to purge and to mark the stream disposed.
++            // Every Dispose that enters before one of them sets DisposedFlag purges (racing purges can mix their
++            // output, as racing writes can); each sets the flag, which is idempotent, and leaves as an operation, so
++            // the resources are still released once, by whichever operation leaves last. A Dispose that finds the
++            // flag set only closes the base stream.
 +            bool entered = TryEnterOperation();
              try
              {
@@ -449,7 +498,7 @@ index 335a57b90fb..646b73058f4 100644
              }
              finally
              {
-@@ -731,24 +879,15 @@ protected override void Dispose(bool disposing)
+@@ -731,24 +882,15 @@ protected override void Dispose(bool disposing)
  
                      try
                      {
@@ -480,7 +529,7 @@ index 335a57b90fb..646b73058f4 100644
                          base.Dispose(disposing);
                      }
                  }
-@@ -764,9 +903,13 @@ public override ValueTask DisposeAsync()
+@@ -764,9 +906,13 @@ public override ValueTask DisposeAsync()
              async ValueTask Core()
              {
                  // Same logic as Dispose(true), except with async counterparts.
@@ -495,7 +544,7 @@ index 335a57b90fb..646b73058f4 100644
                  }
                  finally
                  {
-@@ -784,25 +927,10 @@ async ValueTask Core()
+@@ -784,25 +930,10 @@ async ValueTask Core()
                      }
                      finally
                      {
@@ -524,7 +573,7 @@ index 335a57b90fb..646b73058f4 100644
                          }
                      }
                  }
-@@ -845,27 +973,38 @@ internal ValueTask WriteAsyncMemory(ReadOnlyMemory<byte> buffer, CancellationTok
+@@ -845,27 +976,38 @@ internal ValueTask WriteAsyncMemory(ReadOnlyMemory<byte> buffer, CancellationTok
              EnsureNoActiveAsyncOperation();
              EnsureNotDisposed();
  
@@ -574,7 +623,7 @@ index 335a57b90fb..646b73058f4 100644
                  }
              }
          }
-@@ -893,7 +1032,15 @@ public override void CopyTo(Stream destination, int bufferSize)
+@@ -893,7 +1035,15 @@ public override void CopyTo(Stream destination, int bufferSize)
              EnsureNotDisposed();
              if (!CanRead) throw new NotSupportedException();
  
@@ -591,7 +640,7 @@ index 335a57b90fb..646b73058f4 100644
          }
  
          public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
-@@ -939,6 +1086,19 @@ public CopyToStream(DeflateStream deflateStream, Stream destination, int bufferS
+@@ -939,6 +1089,19 @@ public CopyToStream(DeflateStream deflateStream, Stream destination, int bufferS
              }
  
              public async Task CopyFromSourceToDestinationAsync()
@@ -611,3 +660,302 @@ index 335a57b90fb..646b73058f4 100644
              {
                  _deflateStream.AsyncOperationStarting();
                  try
+diff --git a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Inflater.cs b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Inflater.cs
+index e14afbd149d..e67dcff5f1c 100644
+--- a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Inflater.cs
++++ b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Inflater.cs
+@@ -90,9 +90,12 @@ public unsafe int InflateVerified(byte* bufPtr, int length)
+                 }
+                 else
+                 {
+-                    if (_uncompressedSize > _currentInflatedCount)
++                    // Read the count once: reads racing on the stream add to it, and a count read again after the
++                    // check could be past the size, making the length negative and zlib's room 4 GB
++                    long remaining = _uncompressedSize - _currentInflatedCount;
++                    if (remaining > 0)
+                     {
+-                        length = (int)Math.Min(length, _uncompressedSize - _currentInflatedCount);
++                        length = (int)Math.Min(length, remaining);
+                         ReadOutput(bufPtr, length, out bytesRead);
+                         _currentInflatedCount += bytesRead;
+                     }
+@@ -118,14 +121,8 @@ private unsafe void ReadOutput(byte* bufPtr, int length, out int bytesRead)
+         {
+             if (ReadInflateOutput(bufPtr, length, ZLibNative.FlushCode.NoFlush, out bytesRead) == ZLibNative.ErrorCode.StreamEnd)
+             {
+-                if (!NeedsInput() && IsGzipStream() && IsInputBufferHandleAllocated)
+-                {
+-                    _finished = ResetStreamForLeftoverInput();
+-                }
+-                else
+-                {
+-                    _finished = true;
+-                }
++                // Whether input is left is decided under the lock, with the read of it (see ResetStreamForLeftoverInput)
++                _finished = !IsGzipStream() || ResetStreamForLeftoverInput();
+             }
+         }
+ 
+@@ -137,12 +134,17 @@ private unsafe void ReadOutput(byte* bufPtr, int length, out int bytesRead)
+         /// </summary>
+         private unsafe bool ResetStreamForLeftoverInput()
+         {
+-            Debug.Assert(!NeedsInput());
+             Debug.Assert(IsGzipStream());
+-            Debug.Assert(IsInputBufferHandleAllocated);
+ 
+             lock (SyncLock)
+             {
++                // A read racing on the stream can have used up the input or let go of it since the inflate that ended
++                // the member, leaving NextIn at the end of the input or null; with no input left the stream is finished
++                if (NeedsInput() || !IsInputBufferHandleAllocated)
++                {
++                    return true;
++                }
++
+                 byte* nextInPointer = (byte*)_zlibStream.NextIn;
+                 uint nextAvailIn = _zlibStream.AvailIn;
+ 
+diff --git a/src/libraries/System.IO.Compression/tests/DeflateStreamDisposeRaceTests.cs b/src/libraries/System.IO.Compression/tests/DeflateStreamDisposeRaceTests.cs
+new file mode 100644
+index 00000000000..a492bcdede0
+--- /dev/null
++++ b/src/libraries/System.IO.Compression/tests/DeflateStreamDisposeRaceTests.cs
+@@ -0,0 +1,108 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.Buffers;
++using System.Threading;
++using Xunit;
++
++namespace System.IO.Compression.Tests
++{
++    public static class DeflateStreamDisposeRaceTests
++    {
++        // A Read blocked in its base stream on one thread and Dispose on another: the stream's pooled buffer is the one
++        // the base stream is filling, so it can't go back to the pool until that Read is done with it.
++
++        // Hands each Read the caller's buffer to keep, then holds it until released
++        private sealed class GateStream : Stream
++        {
++            private readonly byte[] _data;
++            private int _position;
++
++            public GateStream(byte[] data) => _data = data;
++
++            public readonly ManualResetEventSlim Entered = new ManualResetEventSlim();
++            public readonly ManualResetEventSlim Release = new ManualResetEventSlim();
++            public byte[]? ReadBuffer;
++
++            public override int Read(byte[] buffer, int offset, int count)
++            {
++                ReadBuffer = buffer;
++                Entered.Set();
++                Release.Wait();
++
++                int n = Math.Min(count, _data.Length - _position);
++                Array.Copy(_data, _position, buffer, offset, n);
++                _position += n;
++                return n;
++            }
++
++            public override bool CanRead => true;
++            public override bool CanSeek => false;
++            public override bool CanWrite => false;
++            public override long Length => throw new NotSupportedException();
++            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
++            public override void Flush() { }
++            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
++            public override void SetLength(long value) => throw new NotSupportedException();
++            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
++        }
++
++        private static byte[] Compressed()
++        {
++            var compressed = new MemoryStream();
++            using (var deflate = new DeflateStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
++            {
++                deflate.Write(new byte[5000]);
++            }
++
++            return compressed.ToArray();
++        }
++
++        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
++        public static void Dispose_DuringBlockedRead_KeepsTheBufferFromThePool()
++        {
++            // ArrayPool<byte>.Shared gives a thread's next Rent of a size the array that thread returned last. A Dispose that
++            // returned the buffer at once would make the next Rent here the very array the blocked Read is filling. A Gen2 GC
++            // can empty the slot, so this looks a few times.
++            for (int attempt = 0; attempt < 3; attempt++)
++            {
++                var gate = new GateStream(Compressed());
++                var deflate = new DeflateStream(gate, CompressionMode.Decompress, leaveOpen: true);
++
++                Exception? readError = null;
++                var reader = new Thread(() =>
++                {
++                    try
++                    {
++                        deflate.Read(new byte[100], 0, 100);
++                    }
++                    catch (Exception e)
++                    {
++                        readError = e;
++                    }
++                });
++                reader.Start();
++                gate.Entered.Wait();
++
++                deflate.Dispose();
++
++                byte[] readBuffer = gate.ReadBuffer!;
++                byte[] next = ArrayPool<byte>.Shared.Rent(readBuffer.Length);
++                bool handedOut = ReferenceEquals(next, readBuffer);
++                if (!handedOut)
++                {
++                    ArrayPool<byte>.Shared.Return(next);
++                }
++
++                gate.Release.Set();
++                reader.Join();
++
++                Assert.False(handedOut, "Dispose returned the buffer a Read was still filling to ArrayPool<byte>.Shared");
++
++                // The Read the stream was disposed under fails as a read on a disposed stream does
++                Assert.IsType<ObjectDisposedException>(readError);
++                Assert.Throws<ObjectDisposedException>(() => deflate.Read(new byte[1], 0, 1));
++            }
++        }
++    }
++}
+diff --git a/src/libraries/System.IO.Compression/tests/InflaterLeftoverInputTests.cs b/src/libraries/System.IO.Compression/tests/InflaterLeftoverInputTests.cs
+new file mode 100644
+index 00000000000..d2d1ab465b6
+--- /dev/null
++++ b/src/libraries/System.IO.Compression/tests/InflaterLeftoverInputTests.cs
+@@ -0,0 +1,109 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.Diagnostics.CodeAnalysis;
++using System.Reflection;
++using Xunit;
++
++namespace System.IO.Compression.Tests
++{
++    public static class InflaterLeftoverInputTests
++    {
++        // When a gzip member ends, the inflater looks at the input left after it for the next member's header. Reads
++        // racing on one stream can use the input up, or let go of it, between the inflate that ended the member and that
++        // look, which then has to find no input rather than read through what zlib's input pointer was left at.
++        //
++        // Nothing calls out of the inflater between the two, so no base stream can hold a racing read there. These tests
++        // put the inflater in the state such a read leaves and take the look directly.
++
++        private static readonly Type s_inflater = typeof(DeflateStream).Assembly.GetType("System.IO.Compression.Inflater", throwOnError: true)!;
++
++        [UnconditionalSuppressMessage("ReflectionAnalysis", "IL2080", Justification = "The tests keep Inflater's members with DynamicDependency")]
++        private static object Invoke(object? target, string name, params object?[] args)
++        {
++            try
++            {
++                MethodInfo method = Array.Find(
++                    s_inflater.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance),
++                    m => m.Name == name && m.GetParameters().Length == args.Length)!;
++                return method.Invoke(target, args)!;
++            }
++            catch (TargetInvocationException e)
++            {
++                throw e.InnerException!;
++            }
++        }
++
++        private static byte[] GZipMember()
++        {
++            var compressed = new MemoryStream();
++            using (var gzip = new GZipStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
++            {
++                gzip.Write(new byte[1000]);
++            }
++
++            return compressed.ToArray();
++        }
++
++        // A gzip inflater (window bits 31) given the member as input, inflated without letting go of the input
++        private static unsafe object InflatedToTheEnd(byte[] array, int length)
++        {
++            object inflater = Invoke(null, "CreateInflater", 31, -1L);
++            Invoke(inflater, "SetInput", array, 0, length);
++
++            Type flushCode = typeof(DeflateStream).Assembly.GetType("System.IO.Compression.ZLibNative+FlushCode", throwOnError: true)!;
++            byte[] output = new byte[4096];
++            fixed (byte* p = output)
++            {
++                object?[] args = { Pointer.Box(p, typeof(byte*)), output.Length, Enum.ToObject(flushCode, 0), 0 };
++                Invoke(inflater, "ReadInflateOutput", args);
++                Assert.Equal(1000, (int)args[3]!);
++            }
++
++            Assert.True((bool)Invoke(inflater, "NeedsInput"));
++            return inflater;
++        }
++
++        [Fact]
++        [DynamicDependency(DynamicallyAccessedMemberTypes.All, "System.IO.Compression.Inflater", "System.IO.Compression")]
++        public static void LeftoverInputCheck_AfterInputWasUsedUp_ReadsNothingPastIt()
++        {
++            byte[] member = GZipMember();
++
++            // What lies past the input looks like the next member's header, so a look past the input sees one
++            byte[] array = new byte[member.Length + 2];
++            member.CopyTo(array, 0);
++            array[member.Length] = 0x1F;
++            array[member.Length + 1] = 0x8B;
++
++            object inflater = InflatedToTheEnd(array, member.Length);
++            try
++            {
++                Assert.True((bool)Invoke(inflater, "ResetStreamForLeftoverInput"), "The inflater read past its input for the next member");
++            }
++            finally
++            {
++                ((IDisposable)inflater).Dispose();
++            }
++        }
++
++        [Fact]
++        [DynamicDependency(DynamicallyAccessedMemberTypes.All, "System.IO.Compression.Inflater", "System.IO.Compression")]
++        public static void LeftoverInputCheck_AfterInputWasLetGo_FindsNoInput()
++        {
++            byte[] member = GZipMember();
++            object inflater = InflatedToTheEnd(member, member.Length);
++            try
++            {
++                // What InflateVerified does once the input is used up: zlib's input pointer goes back to null
++                Invoke(inflater, "DeallocateInputBufferHandle", true);
++
++                Assert.True((bool)Invoke(inflater, "ResetStreamForLeftoverInput"));
++            }
++            finally
++            {
++                ((IDisposable)inflater).Dispose();
++            }
++        }
++    }
++}
+diff --git a/src/libraries/System.IO.Compression/tests/System.IO.Compression.Tests.csproj b/src/libraries/System.IO.Compression/tests/System.IO.Compression.Tests.csproj
+index e425efa75a8..8303afb8422 100644
+--- a/src/libraries/System.IO.Compression/tests/System.IO.Compression.Tests.csproj
++++ b/src/libraries/System.IO.Compression/tests/System.IO.Compression.Tests.csproj
+@@ -15,7 +15,9 @@
+ 
+   <ItemGroup>
+     <Compile Include="CompressionStreamUnitTests.ZLib.cs" />
++    <Compile Include="InflaterLeftoverInputTests.cs" />
+     <Compile Include="CompressionStreamUnitTests.Deflate.cs" />
++    <Compile Include="DeflateStreamDisposeRaceTests.cs" />
+     <Compile Include="CompressionStreamUnitTests.Gzip.cs" />
+     <Compile Include="ZipCryptoStreamConformanceTests.cs" />
+     <Compile Include="WinZipAesStreamConformanceTests.cs" />

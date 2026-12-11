@@ -14,7 +14,7 @@ SandboxedStreamBridge seals every Stream slot that takes or hands out memory
 or a stream (Read and Write in both forms, ReadAsync, WriteAsync, CopyTo,
 CopyToAsync, Begin/EndRead, Begin/EndWrite). Each gives the sandboxed class an
 array from the sandbox's pool (SandboxedArrayPool<byte>, what
-ArrayPool<byte>.Shared is for sandboxed code: zeroed on rent, bounded, trimmed
+ArrayPool<byte>.Shared is for sandboxed code: bounded, trimmed
 on gen2, never shared with trusted code) and copies in or out; the copy loops
 and Begin/End run on those slots. SandboxedStream, derived from it, declares
 the same members again as new slots, which the sandboxed class's overrides
@@ -64,7 +64,7 @@ index 1c75209ada5..07eac929c08 100644
      <Compile Include="$(MSBuildThisFileDirectory)System\IO\StringReader.cs" />
 diff --git a/src/libraries/System.Private.CoreLib/src/System/IO/Stream.Sandboxed.cs b/src/libraries/System.Private.CoreLib/src/System/IO/Stream.Sandboxed.cs
 new file mode 100644
-index 00000000000..b25b7720214
+index 00000000000..3b41c62e73f
 --- /dev/null
 +++ b/src/libraries/System.Private.CoreLib/src/System/IO/Stream.Sandboxed.cs
 @@ -0,0 +1,623 @@
@@ -108,9 +108,9 @@ index 00000000000..b25b7720214
 +
 +        private protected SandboxedStreamBridge() { }
 +
-+        // The pool sandboxed code gets for ArrayPool<byte>.Shared: it shares no array with trusted code, hands out only
-+        // zeroed arrays, and is bounded and trimmed on gen2. Sandboxed code may keep an array it was given, so nothing that
-+        // reaches it is ever pooled for trusted code.
++        // The pool sandboxed code gets for ArrayPool<byte>.Shared: it shares no array with trusted code, so an array holds only
++        // what sandboxed code or a write to a sandboxed stream put there, and it is bounded and trimmed on gen2. Sandboxed
++        // code may keep an array it was given, so nothing that reaches it is ever pooled for trusted code.
 +        private protected static byte[] Rent(int length) => SandboxedArrayPool<byte>.s_instance.Rent(length);
 +
 +        private protected static void Return(byte[] array) => SandboxedArrayPool<byte>.s_instance.Return(array);

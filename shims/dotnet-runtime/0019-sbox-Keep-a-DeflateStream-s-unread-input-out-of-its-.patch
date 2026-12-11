@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Wed, 9 Dec 2026 17:51:50 +0000
+Subject: sbox: Keep a DeflateStream's unread input out of its base stream's
+ buffer
+
+CopyTo has the base stream push chunks into the inflater, from a buffer
+the base stream owns and often rented from the pool. When the
+destination threw, or the data ended before the chunk did, zlib kept
+pointing into that buffer after the base stream reused or returned it,
+and a later Read inflated whatever another owner had written there.
+
+Before each chunk goes back, the inflater copies the input it hasn't
+consumed into an array of its own, reused across chunks. Reads after a
+failed copy carry on from where it stopped. Replacing input releases the
+old pin.
+
+DeflateStreamFaultedCopyToTests has a base stream push its data from a
+buffer of its own in CopyTo and CopyToAsync, the destination throw on its
+second write, and the base stream scribble over its buffer once the push
+returns. Reads after the failed copy must carry on with the data that
+follows the lost chunk. On stock they inflate the scribbled buffer and
+end early.
+---
+ .../Compression/DeflateZLib/DeflateStream.cs  |  58 ++++---
+ .../IO/Compression/DeflateZLib/Inflater.cs    |  38 +++++
+ .../tests/DeflateStreamFaultedCopyToTests.cs  | 152 ++++++++++++++++++
+ .../tests/System.IO.Compression.Tests.csproj  |   1 +
+ 4 files changed, 227 insertions(+), 22 deletions(-)
+ create mode 100644 src/libraries/System.IO.Compression/tests/DeflateStreamFaultedCopyToTests.cs
+
+diff --git a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
+index 7a55cde17aa..3c51687f162 100644
+--- a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
++++ b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/DeflateStream.cs
+@@ -1233,21 +1233,28 @@ private async ValueTask WriteAsyncCore(ReadOnlyMemory<byte> buffer, Cancellation
+ 
+                 // Feed the data from base stream into decompression engine.
+                 _deflateStream._inflater.SetInput(buffer);
+-
+-                // While there's more decompressed data available, forward it to the buffer stream.
+-                while (!_deflateStream._inflater.Finished())
++                try
+                 {
+-                    int bytesRead = _deflateStream._inflater.Inflate(new Span<byte>(_arrayPoolBuffer));
+-                    if (bytesRead > 0)
+-                    {
+-                        await _destination.WriteAsync(new ReadOnlyMemory<byte>(_arrayPoolBuffer, 0, bytesRead), cancellationToken).ConfigureAwait(false);
+-                    }
+-                    else if (_deflateStream._inflater.NeedsInput())
++                    // While there's more decompressed data available, forward it to the buffer stream.
++                    while (!_deflateStream._inflater.Finished())
+                     {
+-                        // only break if we read 0 and ran out of input, if input is still available it may be another GZip payload
+-                        break;
++                        int bytesRead = _deflateStream._inflater.Inflate(new Span<byte>(_arrayPoolBuffer));
++                        if (bytesRead > 0)
++                        {
++                            await _destination.WriteAsync(new ReadOnlyMemory<byte>(_arrayPoolBuffer, 0, bytesRead), cancellationToken).ConfigureAwait(false);
++                        }
++                        else if (_deflateStream._inflater.NeedsInput())
++                        {
++                            // only break if we read 0 and ran out of input, if input is still available it may be another GZip payload
++                            break;
++                        }
+                     }
+                 }
++                finally
++                {
++                    // The base stream may reuse or return its buffer once this completes
++                    _deflateStream._inflater.CopyInputToOwnBuffer();
++                }
+             }
+ 
+             public override void Write(byte[] buffer, int offset, int count)
+@@ -1269,21 +1276,28 @@ public override void Write(byte[] buffer, int offset, int count)
+                 Debug.Assert(_deflateStream._inflater != null);
+                 // Feed the data from base stream into the decompression engine.
+                 _deflateStream._inflater.SetInput(buffer, offset, count);
+-
+-                // While there's more decompressed data available, forward it to the buffer stream.
+-                while (!_deflateStream._inflater.Finished())
++                try
+                 {
+-                    int bytesRead = _deflateStream._inflater.Inflate(new Span<byte>(_arrayPoolBuffer));
+-                    if (bytesRead > 0)
+-                    {
+-                        _destination.Write(_arrayPoolBuffer, 0, bytesRead);
+-                    }
+-                    else if (_deflateStream._inflater.NeedsInput())
++                    // While there's more decompressed data available, forward it to the buffer stream.
++                    while (!_deflateStream._inflater.Finished())
+                     {
+-                        // only break if we read 0 and ran out of input, if input is still available it may be another GZip payload
+-                        break;
++                        int bytesRead = _deflateStream._inflater.Inflate(new Span<byte>(_arrayPoolBuffer));
++                        if (bytesRead > 0)
++                        {
++                            _destination.Write(_arrayPoolBuffer, 0, bytesRead);
++                        }
++                        else if (_deflateStream._inflater.NeedsInput())
++                        {
++                            // only break if we read 0 and ran out of input, if input is still available it may be another GZip payload
++                            break;
++                        }
+                     }
+                 }
++                finally
++                {
++                    // The base stream may reuse or return its buffer once this returns
++                    _deflateStream._inflater.CopyInputToOwnBuffer();
++                }
+             }
+ 
+             public override bool CanWrite => true;
+diff --git a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Inflater.cs b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Inflater.cs
+index e67dcff5f1c..d8a32871d05 100644
+--- a/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Inflater.cs
++++ b/src/libraries/System.IO.Compression/src/System/IO/Compression/DeflateZLib/Inflater.cs
+@@ -21,6 +21,8 @@ internal sealed class Inflater : IDisposable
+         private readonly int _windowBits;                           // The WindowBits parameter passed to Inflater construction
+         private readonly ZLibNative.ZLibStreamHandle _zlibStream;   // The handle to the primary underlying zlib stream
+         private MemoryHandle _inputBufferHandle;                    // The handle to the buffer that provides input to _zlibStream
++        private byte[]? _ownInput;                                  // Holds input copied out of a caller's buffer
++        private bool _inputIsOwn;                                   // Whether the input is in _ownInput
+         private readonly long _uncompressedSize;
+         private long _currentInflatedCount;
+ 
+@@ -191,14 +193,49 @@ public unsafe void SetInput(ReadOnlyMemory<byte> inputBuffer)
+ 
+             lock (SyncLock)
+             {
++                // Input set by a racing call is replaced, so its pin goes too
++                _inputBufferHandle.Dispose();
+                 _inputBufferHandle = inputBuffer.Pin();
+                 _zlibStream.NextIn = (IntPtr)_inputBufferHandle.Pointer;
+                 _zlibStream.AvailIn = (uint)inputBuffer.Length;
++                _inputIsOwn = false;
+                 _finished = false;
+                 _nonEmptyInput = true;
+             }
+         }
+ 
++        /// <summary>
++        /// Moves input that zlib hasn't consumed yet out of the caller's buffer into one the inflater owns,
++        /// for callers that get their buffer back (to reuse it or return it to a pool) before the input is used up.
++        /// </summary>
++        public unsafe void CopyInputToOwnBuffer()
++        {
++            lock (SyncLock)
++            {
++                if (!IsInputBufferHandleAllocated || _inputIsOwn)
++                {
++                    return;
++                }
++
++                int availIn = (int)_zlibStream.AvailIn;
++                if (availIn == 0)
++                {
++                    DeallocateInputBufferHandle(resetStreamHandle: true);
++                    return;
++                }
++
++                // zlib holds no pointer into _ownInput unless it is the input, so it can be reused
++                byte[] own = _ownInput is { } previous && previous.Length >= availIn ? previous : GC.AllocateUninitializedArray<byte>(availIn);
++                new ReadOnlySpan<byte>((byte*)_zlibStream.NextIn, availIn).CopyTo(own);
++                _ownInput = own;
++
++                _inputBufferHandle.Dispose();
++                _inputBufferHandle = own.AsMemory(0, availIn).Pin();
++                _zlibStream.NextIn = (IntPtr)_inputBufferHandle.Pointer;
++                _inputIsOwn = true;
++            }
++        }
++
+         private void Dispose(bool disposing)
+         {
+             if (!_isDisposed)
+@@ -299,6 +336,7 @@ private void DeallocateInputBufferHandle(bool resetStreamHandle)
+                 }
+ 
+                 _inputBufferHandle.Dispose();
++                _inputIsOwn = false;
+             }
+         }
+ 
+diff --git a/src/libraries/System.IO.Compression/tests/DeflateStreamFaultedCopyToTests.cs b/src/libraries/System.IO.Compression/tests/DeflateStreamFaultedCopyToTests.cs
+new file mode 100644
+index 00000000000..1ecfde23905
+--- /dev/null
++++ b/src/libraries/System.IO.Compression/tests/DeflateStreamFaultedCopyToTests.cs
+@@ -0,0 +1,152 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.Threading;
++using System.Threading.Tasks;
++using Xunit;
++
++namespace System.IO.Compression.Tests
++{
++    public static class DeflateStreamFaultedCopyToTests
++    {
++        // CopyTo has the base stream push its own buffer into the inflater. When the destination throws, the inflater
++        // still has input from that buffer, which is the base stream's again once the copy returns. A Read after the
++        // failed copy carries on from where it stopped, from input of the stream's own.
++
++        // Pushes all of its data in one chunk from a buffer of its own, which it reuses once the push returns
++        private sealed class ChunkPushingStream : Stream
++        {
++            private readonly byte[] _data;
++            private bool _pushed;
++
++            // Pinned, so a read through a pointer kept past the push finds the scribbled bytes rather than wherever a
++            // compacting GC put the array
++            public readonly byte[] Chunk;
++
++            public ChunkPushingStream(byte[] data)
++            {
++                _data = data;
++                Chunk = GC.AllocateArray<byte>(data.Length, pinned: true);
++            }
++
++            private void Scribble() => Chunk.AsSpan().Fill(0xEE);
++
++            public override void CopyTo(Stream destination, int bufferSize)
++            {
++                _pushed = true;
++                _data.CopyTo(Chunk, 0);
++                try
++                {
++                    destination.Write(Chunk, 0, Chunk.Length);
++                }
++                finally
++                {
++                    Scribble();
++                }
++            }
++
++            public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
++            {
++                _pushed = true;
++                _data.CopyTo(Chunk, 0);
++                try
++                {
++                    await destination.WriteAsync(Chunk, 0, Chunk.Length, cancellationToken);
++                }
++                finally
++                {
++                    Scribble();
++                }
++            }
++
++            // Everything went out with the push
++            public override int Read(byte[] buffer, int offset, int count) => _pushed ? 0 : throw new InvalidOperationException("Expected a push first");
++
++            public override bool CanRead => true;
++            public override bool CanSeek => false;
++            public override bool CanWrite => false;
++            public override long Length => throw new NotSupportedException();
++            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
++            public override void Flush() { }
++            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
++            public override void SetLength(long value) => throw new NotSupportedException();
++            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
++        }
++
++        // Keeps what it's given, and throws on the write it's told to fail on
++        private sealed class FaultingDestination : Stream
++        {
++            public readonly MemoryStream Written = new MemoryStream();
++            public int FailOnWrite;
++            private int _writes;
++
++            public override void Write(byte[] buffer, int offset, int count)
++            {
++                if (++_writes == FailOnWrite)
++                {
++                    throw new IOException("The destination failed.");
++                }
++
++                Written.Write(buffer, offset, count);
++            }
++
++            public override bool CanRead => false;
++            public override bool CanSeek => false;
++            public override bool CanWrite => true;
++            public override long Length => throw new NotSupportedException();
++            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
++            public override void Flush() { }
++            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
++            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
++            public override void SetLength(long value) => throw new NotSupportedException();
++        }
++
++        [Theory]
++        [InlineData(false)]
++        [InlineData(true)]
++        public static async Task CopyTo_ThatFaults_ReadCarriesOnFromItsOwnInput(bool async)
++        {
++            var random = new Random(42);
++            byte[] data = new byte[1024 * 1024];
++            for (int i = 0; i < data.Length; i++)
++            {
++                data[i] = (byte)(i / 37 % 5 == 0 ? random.Next(256) : i % 61);
++            }
++
++            var compressed = new MemoryStream();
++            using (var deflate = new DeflateStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
++            {
++                deflate.Write(data);
++            }
++
++            var source = new ChunkPushingStream(compressed.ToArray());
++            var destination = new FaultingDestination { FailOnWrite = 2 };
++            using var inflate = new DeflateStream(source, CompressionMode.Decompress);
++
++            if (async)
++            {
++                await Assert.ThrowsAsync<IOException>(() => inflate.CopyToAsync(destination, 16 * 1024));
++            }
++            else
++            {
++                Assert.Throws<IOException>(() => inflate.CopyTo(destination, 16 * 1024));
++            }
++
++            // The chunk the destination failed on is lost; everything after it comes from the input the inflater kept
++            byte[] copied = destination.Written.ToArray();
++            var rest = new MemoryStream();
++            var buffer = new byte[16 * 1024];
++            int read;
++            while ((read = inflate.Read(buffer, 0, buffer.Length)) > 0)
++            {
++                rest.Write(buffer, 0, read);
++            }
++
++            Assert.True(copied.Length > 0 && copied.AsSpan().SequenceEqual(data.AsSpan(0, copied.Length)));
++
++            int lost = data.Length - copied.Length - (int)rest.Length;
++            Assert.InRange(lost, 1, buffer.Length);
++            Assert.True(rest.ToArray().AsSpan().SequenceEqual(data.AsSpan(copied.Length + lost)), "A Read after the failed copy didn't carry on from where it stopped");
++        }
++    }
++}
+diff --git a/src/libraries/System.IO.Compression/tests/System.IO.Compression.Tests.csproj b/src/libraries/System.IO.Compression/tests/System.IO.Compression.Tests.csproj
+index 543c4cc93a5..d49e4d647ce 100644
+--- a/src/libraries/System.IO.Compression/tests/System.IO.Compression.Tests.csproj
++++ b/src/libraries/System.IO.Compression/tests/System.IO.Compression.Tests.csproj
+@@ -21,6 +21,7 @@
+     <Compile Include="CompressionStreamUnitTests.Gzip.cs" />
+     <Compile Include="DeflateStreamFaultedWriteTests.cs" />
+     <Compile Include="ZipCryptoStreamConformanceTests.cs" />
++    <Compile Include="DeflateStreamFaultedCopyToTests.cs" />
+     <Compile Include="WinZipAesStreamConformanceTests.cs" />
+     <Compile Include="ZipCryptoStreamWrappedConformanceTests.cs" />
+     <Compile Include="Utilities\ClampedReadStream.cs" />

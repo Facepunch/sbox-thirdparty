@@ -11,8 +11,10 @@ in-process must share no pooled array with trusted code.
 Sandboxed IL's references to ArrayPool<T>.get_Shared now resolve to
 ArrayPool<T>.get_SandboxedShared (the first sandbox redirect), which
 returns SandboxedArrayPool<T>: one pool per element type for all
-sandboxed contexts and nothing else. It hands out zeroed arrays, new or
-reused, clears returned arrays of reference-containing types, doesn't
+sandboxed contexts and nothing else. A new array is allocated zeroed and
+a reused one is handed out as it is: it holds only what sandboxed code,
+or a write to a sandboxed stream, put there. The pool clears returned
+arrays of reference-containing types, doesn't
 pool arrays whose type isn't exactly T[], keeps up to 8 arrays per size
 up to 1M elements, and drops arrays left unused through a gen2 interval
 (all of them under high memory pressure). Its storage is not generic, so
@@ -104,7 +106,7 @@ index 0834cf92f88..3033e2c3e1c 100644
          /// </summary>
 diff --git a/src/libraries/System.Private.CoreLib/src/System/Buffers/SandboxedArrayPool.cs b/src/libraries/System.Private.CoreLib/src/System/Buffers/SandboxedArrayPool.cs
 new file mode 100644
-index 00000000000..35ef0c6ad51
+index 00000000000..37032b81f61
 --- /dev/null
 +++ b/src/libraries/System.Private.CoreLib/src/System/Buffers/SandboxedArrayPool.cs
 @@ -0,0 +1,232 @@
@@ -127,10 +129,11 @@ index 00000000000..35ef0c6ad51
 +    /// So no array is ever pooled between sandboxed and trusted code.
 +    /// </para>
 +    /// <para>
-+    /// A sandboxed caller can keep an array after returning it and go on writing to it, so the pool trusts nothing an array holds:
-+    /// Rent always hands out a zeroed array (a new one, or a pooled one it clears), so a renter never gets what someone else left
-+    /// in it. Return clears arrays of types that hold references, so pooled arrays don't keep objects, or the contexts that define
-+    /// them, alive. An array whose type isn't exactly T[] (a string[] returned as an object[]) isn't pooled.
++    /// A pooled array only ever held what sandboxed code, or the Stream bridge on its behalf, put in it, so Rent hands it out as it
++    /// is, as <see cref="SharedArrayPool{T}"/> does: what a renter can find in it is another sandboxed renter's data, and sandboxed
++    /// contexts aren't kept apart from each other. A new array is allocated zeroed, never uninitialized. Return clears arrays of
++    /// types that hold references, so pooled arrays don't keep objects, or the contexts that define them, alive. An array whose
++    /// type isn't exactly T[] (a string[] returned as an object[]) isn't pooled.
 +    /// </para>
 +    /// <para>
 +    /// It pools up to 8 arrays of each size up to 1M elements, and lets go of the arrays that went unused through a whole
@@ -154,9 +157,7 @@ index 00000000000..35ef0c6ad51
 +                if (bucketIndex < SandboxedArrayPoolBuckets.NumBuckets && _buckets.TryPop(bucketIndex) is Array pooled)
 +                {
 +                    // Only exact T[] arrays are pushed into this pool's buckets
-+                    T[] buffer = Unsafe.As<T[]>(pooled);
-+                    Array.Clear(buffer);
-+                    return buffer;
++                    return Unsafe.As<T[]>(pooled);
 +                }
 +
 +                // A bucket's length, so the array can be returned
@@ -171,6 +172,7 @@ index 00000000000..35ef0c6ad51
 +                ArgumentOutOfRangeException.ThrowIfNegative(minimumLength);
 +            }
 +
++            // Zeroed: a new array holds nothing of anyone's
 +            return new T[minimumLength];
 +        }
 +

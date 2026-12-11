@@ -19,15 +19,34 @@ plain array, Parse(Stream) and ParseAsync read into plain arrays, and
 SerializeToDocument copies the serializer's pooled output. Dispose drops
 the references and later reads still throw ObjectDisposedException; a
 read racing it finds the old arrays, or none.
+
+JsonDocument.ParseValue(Stream) and ParseAsyncCoreUnrented (behind
+JsonNode.Parse(Stream), JsonElement.ParseValue and their async forms)
+still copied what ReadToEnd read, as stock did to give a rented array
+back. ReadToEnd now reads into arrays the GC owns, so the copy only cost a
+second full-size allocation: a 4 MB document from a MemoryStream
+allocated 17.7 MB against stock's 13.5 MB.
+
+The document now keeps the array itself. It still copies when reading an
+unseekable stream left the array more than an eighth larger than the
+text, as doubling can, so a long-lived document doesn't hold up to twice
+its size. Nothing here comes from or goes to a pool.
+
+ParseValue(ReadOnlySpan<char>), behind JsonElement.Parse(string) and
+JsonNode.Parse(string), computed the exact UTF-8 size, rented a temporary,
+transcoded into it, copied that into a new array the document keeps, then
+cleared and returned the temporary (stock code). It now transcodes straight
+into the kept array: one copy of the text and one clear fewer, no pool
+traffic, the same allocation. The document's memory is still the GC's.
 ---
- .../Json/Document/JsonDocument.MetadataDb.cs  |  90 ++---
- .../Text/Json/Document/JsonDocument.Parse.cs  | 370 ++++++------------
+ .../Json/Document/JsonDocument.MetadataDb.cs  |  90 ++--
+ .../Text/Json/Document/JsonDocument.Parse.cs  | 402 ++++++------------
  .../System/Text/Json/Document/JsonDocument.cs |  37 +-
  .../Text/Json/Document/JsonElement.Parse.cs   |   6 +-
  .../JsonSerializer.Write.Document.cs          |  18 +-
  .../JsonDocumentPoolTests.cs                  |  78 ++++
  .../System.Text.Json.Tests.csproj             |   1 +
- 7 files changed, 243 insertions(+), 357 deletions(-)
+ 7 files changed, 256 insertions(+), 376 deletions(-)
  create mode 100644 src/libraries/System.Text.Json/tests/System.Text.Json.Tests/JsonDocumentPoolTests.cs
 
 diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.MetadataDb.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.MetadataDb.cs
@@ -175,7 +194,7 @@ index 1a4ef8f52c7..839c7d43f2d 100644
              }
  
 diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.Parse.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.Parse.cs
-index 71e356c2936..9dda63cc205 100644
+index 71e356c2936..1481618da92 100644
 --- a/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.Parse.cs
 +++ b/src/libraries/System.Text.Json/src/System/Text/Json/Document/JsonDocument.Parse.cs
 @@ -83,25 +83,13 @@ public static JsonDocument Parse(ReadOnlySequence<byte> utf8Json, JsonDocumentOp
@@ -252,7 +271,7 @@ index 71e356c2936..9dda63cc205 100644
                  allowDuplicateProperties: options.AllowDuplicateProperties);
          }
  
-@@ -157,14 +135,7 @@ internal static JsonDocument ParseValue(Stream utf8Json, JsonDocumentOptions opt
+@@ -157,17 +135,9 @@ internal static JsonDocument ParseValue(Stream utf8Json, JsonDocumentOptions opt
              Debug.Assert(utf8Json is not null);
  
              ArraySegment<byte> drained = ReadToEnd(utf8Json);
@@ -264,11 +283,14 @@ index 71e356c2936..9dda63cc205 100644
 -            // Holds document content, clear it before returning it.
 -            drained.AsSpan().Clear();
 -            ArrayPool<byte>.Shared.Return(drained.Array);
-+            byte[] owned = drained.AsSpan().ToArray();
  
              return ParseUnrented(
-                 owned.AsMemory(),
-@@ -221,22 +192,11 @@ private static async Task<JsonDocument> ParseAsyncCore(
+-                owned.AsMemory(),
++                Kept(drained),
+                 options.GetReaderOptions(),
+                 allowDuplicateProperties: options.AllowDuplicateProperties);
+         }
+@@ -221,22 +191,11 @@ private static async Task<JsonDocument> ParseAsyncCore(
              CancellationToken cancellationToken = default)
          {
              ArraySegment<byte> drained = await ReadToEndAsync(utf8Json, cancellationToken).ConfigureAwait(false);
@@ -296,7 +318,7 @@ index 71e356c2936..9dda63cc205 100644
          }
  
          internal static async Task<JsonDocument> ParseAsyncCoreUnrented(
-@@ -245,14 +205,7 @@ internal static async Task<JsonDocument> ParseAsyncCoreUnrented(
+@@ -245,17 +204,9 @@ internal static async Task<JsonDocument> ParseAsyncCoreUnrented(
              CancellationToken cancellationToken = default)
          {
              ArraySegment<byte> drained = await ReadToEndAsync(utf8Json, cancellationToken).ConfigureAwait(false);
@@ -308,11 +330,14 @@ index 71e356c2936..9dda63cc205 100644
 -            // Holds document content, clear it before returning it.
 -            drained.AsSpan().Clear();
 -            ArrayPool<byte>.Shared.Return(drained.Array);
-+            byte[] owned = drained.AsSpan().ToArray();
  
              return ParseUnrented(
-                 owned.AsMemory(),
-@@ -283,26 +236,15 @@ public static JsonDocument Parse([StringSyntax(StringSyntaxAttribute.Json)] Read
+-                owned.AsMemory(),
++                Kept(drained),
+                 options.GetReaderOptions(),
+                 allowDuplicateProperties: options.AllowDuplicateProperties);
+         }
+@@ -283,48 +234,25 @@ public static JsonDocument Parse([StringSyntax(StringSyntaxAttribute.Json)] Read
          {
              ReadOnlySpan<char> jsonChars = json.Span;
              int expectedByteCount = JsonReaderHelper.GetUtf8ByteCount(jsonChars);
@@ -323,9 +348,7 @@ index 71e356c2936..9dda63cc205 100644
 -            {
 -                int actualByteCount = JsonReaderHelper.GetUtf8FromText(jsonChars, utf8Bytes);
 -                Debug.Assert(expectedByteCount == actualByteCount);
-+            int actualByteCount = JsonReaderHelper.GetUtf8FromText(jsonChars, utf8Bytes);
-+            Debug.Assert(expectedByteCount == actualByteCount);
- 
+-
 -                return Parse(
 -                    utf8Bytes.AsMemory(0, actualByteCount),
 -                    options.GetReaderOptions(),
@@ -339,6 +362,9 @@ index 71e356c2936..9dda63cc205 100644
 -                ArrayPool<byte>.Shared.Return(utf8Bytes);
 -                throw;
 -            }
++            int actualByteCount = JsonReaderHelper.GetUtf8FromText(jsonChars, utf8Bytes);
++            Debug.Assert(expectedByteCount == actualByteCount);
++
 +            return Parse(
 +                utf8Bytes.AsMemory(0, actualByteCount),
 +                options.GetReaderOptions(),
@@ -346,7 +372,33 @@ index 71e356c2936..9dda63cc205 100644
          }
  
          internal static JsonDocument ParseValue(ReadOnlySpan<char> json, JsonDocumentOptions options)
-@@ -393,7 +335,7 @@ public static JsonDocument Parse([StringSyntax(StringSyntaxAttribute.Json)] stri
+         {
++            // The exact size is known, so the text goes straight into the array the document keeps
+             int expectedByteCount = JsonReaderHelper.GetUtf8ByteCount(json);
+-            byte[] owned;
+-            byte[] utf8Bytes = ArrayPool<byte>.Shared.Rent(expectedByteCount);
++            byte[] owned = new byte[expectedByteCount];
+ 
+-            try
+-            {
+-                int actualByteCount = JsonReaderHelper.GetUtf8FromText(json, utf8Bytes);
+-                Debug.Assert(expectedByteCount == actualByteCount);
+-
+-                owned = new byte[actualByteCount];
+-                Buffer.BlockCopy(utf8Bytes, 0, owned, 0, actualByteCount);
+-            }
+-            finally
+-            {
+-                // Holds document content, clear it before returning it.
+-                utf8Bytes.AsSpan(0, expectedByteCount).Clear();
+-                ArrayPool<byte>.Shared.Return(utf8Bytes);
+-            }
++            int actualByteCount = JsonReaderHelper.GetUtf8FromText(json, owned);
++            Debug.Assert(expectedByteCount == actualByteCount);
+ 
+             return ParseUnrented(
+                 owned.AsMemory(),
+@@ -393,7 +321,7 @@ public static JsonDocument Parse([StringSyntax(StringSyntaxAttribute.Json)] stri
          /// </exception>
          public static bool TryParseValue(ref Utf8JsonReader reader, [NotNullWhen(true)] out JsonDocument? document)
          {
@@ -355,7 +407,7 @@ index 71e356c2936..9dda63cc205 100644
          }
  
          /// <summary>
-@@ -436,7 +378,7 @@ public static JsonDocument ParseValue(ref Utf8JsonReader reader) =>
+@@ -436,7 +364,7 @@ public static JsonDocument ParseValue(ref Utf8JsonReader reader) =>
  
          internal static JsonDocument ParseValue(ref Utf8JsonReader reader, bool allowDuplicateProperties)
          {
@@ -364,7 +416,7 @@ index 71e356c2936..9dda63cc205 100644
  
              Debug.Assert(ret, "TryParseValue returned false with shouldThrow: true.");
              Debug.Assert(document is not null, "null document returned with shouldThrow: true.");
-@@ -447,7 +389,7 @@ internal static bool TryParseValue(
+@@ -447,7 +375,7 @@ internal static bool TryParseValue(
              ref Utf8JsonReader reader,
              [NotNullWhen(true)] out JsonDocument? document,
              bool shouldThrow,
@@ -373,7 +425,7 @@ index 71e356c2936..9dda63cc205 100644
              bool allowDuplicateProperties = true)
          {
              JsonReaderState state = reader.CurrentState;
-@@ -535,7 +477,7 @@ internal static bool TryParseValue(
+@@ -535,7 +463,7 @@ internal static bool TryParseValue(
                      case JsonTokenType.False:
                      case JsonTokenType.True:
                      case JsonTokenType.Null:
@@ -382,7 +434,7 @@ index 71e356c2936..9dda63cc205 100644
                          {
                              if (reader.HasValueSequence)
                              {
-@@ -641,51 +583,21 @@ internal static bool TryParseValue(
+@@ -641,51 +569,21 @@ internal static bool TryParseValue(
                  throw;
              }
  
@@ -443,7 +495,7 @@ index 71e356c2936..9dda63cc205 100644
              return true;
          }
  
-@@ -713,22 +625,21 @@ JsonDocument Create(byte[] utf8Json)
+@@ -713,22 +611,21 @@ JsonDocument Create(byte[] utf8Json)
              }
          }
  
@@ -469,7 +521,7 @@ index 71e356c2936..9dda63cc205 100644
  
                  if (!allowDuplicateProperties)
                  {
-@@ -737,8 +648,6 @@ private static JsonDocument Parse(
+@@ -737,8 +634,6 @@ private static JsonDocument Parse(
              }
              catch
              {
@@ -478,7 +530,7 @@ index 71e356c2936..9dda63cc205 100644
                  database.Dispose();
                  throw;
              }
-@@ -772,7 +681,7 @@ private static JsonDocument ParseUnrented(
+@@ -772,7 +667,7 @@ private static JsonDocument ParseUnrented(
              }
              else
              {
@@ -487,10 +539,18 @@ index 71e356c2936..9dda63cc205 100644
                  var stack = new StackRowStack(JsonDocumentOptions.DefaultMaxDepth * StackRow.Size);
                  try
                  {
-@@ -794,78 +703,61 @@ private static JsonDocument ParseUnrented(
+@@ -794,78 +689,69 @@ private static JsonDocument ParseUnrented(
              return document;
          }
  
++        // What a document that lives as long as its elements keeps of what ReadToEnd(Async) read: the array itself,
++        // which the GC owns, unless reading an unseekable stream left it much larger than the text, as doubling can.
++        private static ReadOnlyMemory<byte> Kept(ArraySegment<byte> drained)
++        {
++            Debug.Assert(drained.Array is not null);
++            return drained.Array.Length - drained.Count > drained.Count / 8 ? drained.AsSpan().ToArray() : drained.AsMemory();
++        }
++
 +        // Reads into arrays the GC owns: the result becomes the document's text, and the stream is handed the array.
          private static ArraySegment<byte> ReadToEnd(Stream stream)
          {
@@ -522,11 +582,6 @@ index 71e356c2936..9dda63cc205 100644
 -                {
 -                    // No need for checking for growth, the minimal rent sizes both guarantee it'll fit.
 -                    Debug.Assert(rented.Length >= utf8Bom.Length);
--
--                    lastRead = stream.Read(
--                        rented,
--                        written,
--                        utf8Bom.Length - written);
 +                // Ask for 1 more than the length to avoid resizing later,
 +                // which is unnecessary in the common case where the stream length doesn't change.
 +                long expectedLength = Math.Max(utf8Bom.Length, stream.Length - stream.Position) + 1;
@@ -537,9 +592,19 @@ index 71e356c2936..9dda63cc205 100644
 +                buffer = new byte[UnseekableStreamInitialRentSize];
 +            }
  
+-                    lastRead = stream.Read(
+-                        rented,
+-                        written,
+-                        utf8Bom.Length - written);
++            int lastRead;
+ 
 -                    written += lastRead;
 -                } while (lastRead > 0 && written < utf8Bom.Length);
-+            int lastRead;
++            // Read up to 3 bytes to see if it's the UTF-8 BOM
++            do
++            {
++                // No need for checking for growth, the minimal sizes both guarantee it'll fit.
++                Debug.Assert(buffer.Length >= utf8Bom.Length);
  
 -                // If we have 3 bytes, and they're the BOM, reset the write position to 0.
 -                if (written == utf8Bom.Length &&
@@ -547,11 +612,10 @@ index 71e356c2936..9dda63cc205 100644
 -                {
 -                    written = 0;
 -                }
-+            // Read up to 3 bytes to see if it's the UTF-8 BOM
-+            do
-+            {
-+                // No need for checking for growth, the minimal sizes both guarantee it'll fit.
-+                Debug.Assert(buffer.Length >= utf8Bom.Length);
++                lastRead = stream.Read(
++                    buffer,
++                    written,
++                    utf8Bom.Length - written);
  
 -                do
 -                {
@@ -563,17 +627,13 @@ index 71e356c2936..9dda63cc205 100644
 -                        // Holds document content, clear it.
 -                        ArrayPool<byte>.Shared.Return(toReturn, clearArray: true);
 -                    }
-+                lastRead = stream.Read(
-+                    buffer,
-+                    written,
-+                    utf8Bom.Length - written);
++                written += lastRead;
++            } while (lastRead > 0 && written < utf8Bom.Length);
  
 -                    lastRead = stream.Read(rented, written, rented.Length - written);
 -                    written += lastRead;
 -                } while (lastRead > 0);
-+                written += lastRead;
-+            } while (lastRead > 0 && written < utf8Bom.Length);
- 
+-
 -                return new ArraySegment<byte>(rented, 0, written);
 +            // If we have 3 bytes, and they're the BOM, reset the write position to 0.
 +            if (written == utf8Bom.Length &&
@@ -604,7 +664,7 @@ index 71e356c2936..9dda63cc205 100644
          }
  
          private static async
-@@ -879,75 +771,57 @@ private static async
+@@ -879,75 +765,57 @@ private static async
              CancellationToken cancellationToken)
          {
              int written = 0;
@@ -616,16 +676,16 @@ index 71e356c2936..9dda63cc205 100644
 +            int utf8BomLength = JsonConstants.Utf8Bom.Length;
 +
 +            if (stream.CanSeek)
-+            {
+             {
+-                // Save the length to a local to be reused across awaits.
+-                int utf8BomLength = JsonConstants.Utf8Bom.Length;
 +                // Ask for 1 more than the length to avoid resizing later,
 +                // which is unnecessary in the common case where the stream length doesn't change.
 +                long expectedLength = Math.Max(utf8BomLength, stream.Length - stream.Position) + 1;
 +                buffer = new byte[checked((int)expectedLength)];
 +            }
 +            else
-             {
--                // Save the length to a local to be reused across awaits.
--                int utf8BomLength = JsonConstants.Utf8Bom.Length;
++            {
 +                buffer = new byte[UnseekableStreamInitialRentSize];
 +            }
  

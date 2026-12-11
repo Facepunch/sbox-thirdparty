@@ -11,25 +11,24 @@ The patches are `*.patch` files from `git format-patch`, applied in file name or
 | Patches | What they do |
 |---------|--------------|
 | 0001–0003 | `StringBuilder` stays memory-safe when calls on one instance race, so sbox gives packages the real type |
-| 0004 | Calls racing on one `Decoder` or `Encoder` keep their fallback bounds per thread, so they stay in their buffers; packages get the real codecs, `StreamReader` and `BinaryReader` |
-| 0005 | `Enumerable.Concat` and `SelectMany` never hand an array rented from `ArrayPool<T>.Shared` to a collection's `CopyTo` |
+| 0004 | Calls racing on one `Decoder` or `Encoder` take their fallback bounds from the conversion that called them, so they stay in their buffers; packages get the real codecs, `StreamReader` and `BinaryReader` |
+| 0005 | `Enumerable.Concat` and `SelectMany` never hand an array rented from `ArrayPool<T>.Shared` to a collection's `CopyTo`: collections that aren't an array or a `List<T>` are enumerated |
 | 0006–0007 | A host marks an `AssemblyLoadContext` sandboxed before anything loads into it, and the VM knows at JIT time whether the IL it compiles is sandboxed. sbox marks its package contexts |
-| 0008 | Sandboxed code gets a separate, zeroing pool from `ArrayPool<T>.Shared` |
+| 0008 | Sandboxed code gets a separate pool from `ArrayPool<T>.Shared`, which shares no array with trusted code |
 | 0009–0011 | A sandboxed class declared as deriving from `Stream` gets an internal bridge class as its parent, so framework callers never hand it their own buffers or streams. A sandboxed subclass of a framework stream that overrides a buffer-taking member is refused at load |
-| 0012 | An override of `Random.NextBytes` only ever gets memory it filled itself |
-| 0013–0015 | IL the VM generates as a sandboxed method's body counts as sandboxed. Sandboxed code can't use `UnsafeAccessor`, P/Invoke, unmanaged `calli` or COM |
-| 0016–0017, 0021 | A `JsonDocument` holds arrays the GC owns, and a JSON converter that can be sandboxed code never gets a pooled or cached writer |
-| 0018–0020 | `DeflateStream` keeps its buffer and zlib state until its last operation ends, and neither zlib nor the inflater keeps reading a caller's buffer after the call |
-| 0022–0024 | JIT: CSE, redundant branch elimination and strength reduction never take a bounds check, or a length used as one, from a different load of a field than the array being accessed |
-| 0025 | The stream override refusal of 0009–0011 also covers a class that derives from a sandboxed class without being in a sandboxed module itself, which is what a script class is |
-| 0026 | JIT: a loop cloned for `a[i][j]` indexes the one load of `a[i]` whose length its conditions tested, and isn't cloned for that access when the loop could change `a[i]` |
-| 0027 | `OfType<T>().Select(f).Last()` runs the selector only on the element whose type it tested, when another thread changes the source array |
-| 0028–0030 | The garbage collector is [Satori](https://github.com/VSadov/Satori) (its `main` at `b3f6bacda9`) instead of the stock one: the collector, its edits to CoreCLR, and its edits to NativeAOT, which the build compiles and sbox doesn't run |
-| 0031 | Each Satori setting also has a runtime config name, `System.GC.Satori.<Name>`, so a host sets it where it sets the stock collector's, and `GC.GetConfigurationVariables()` lists it |
-| 0032–0034 | Satori reports what sbox's tools read: an allocation tick for every object of 100 KB or more, generation sizes in `GC.GetGCMemoryInfo`, and the last collection's heap size without waiting for the next collection |
+| 0012–0014 | IL the VM generates as a sandboxed method's body counts as sandboxed. Sandboxed code can't use `UnsafeAccessor`, P/Invoke, unmanaged `calli` or COM |
+| 0015–0016, 0020 | A `JsonDocument` holds arrays the GC owns, and a JSON converter that can be sandboxed code never gets a pooled or cached writer |
+| 0017–0019 | `DeflateStream` keeps its buffer and zlib state until its last operation ends, and neither zlib nor the inflater keeps reading a caller's buffer after the call |
+| 0021–0023 | JIT: CSE, redundant branch elimination and strength reduction never take a bounds check, a length used as one, or an element address from a different load of a field than the array being accessed |
+| 0024 | The stream override refusal of 0009–0011 also covers a class that derives from a sandboxed class without being in a sandboxed module itself, which is what a script class is |
+| 0025 | JIT: a loop cloned for `a[i][j]` indexes the one load of `a[i]` whose length its conditions tested, and isn't cloned for that access when the loop could change `a[i]` |
+| 0026 | `OfType<T>().Select(f).Last()` runs the selector only on the element whose type it tested, when another thread changes the source array |
+| 0027–0029 | The garbage collector is [Satori](https://github.com/VSadov/Satori) (its `main` at `b3f6bacda9`) instead of the stock one: the collector, its edits to CoreCLR, and its edits to NativeAOT, which the build compiles and sbox doesn't run. `DOTNET_GCName` and `DOTNET_GCPath` are ignored and no standalone GC is built |
+| 0030 | Each Satori setting also has a runtime config name, `System.GC.Satori.<Name>`, so a host sets it where it sets the stock collector's, and `GC.GetConfigurationVariables()` lists it |
+| 0031–0033 | Satori reports what sbox's tools read: an allocation tick for every object of 100 KB or more, generation sizes in `GC.GetGCMemoryInfo`, and the last collection's heap size without waiting for the next collection |
 
-A runtime has one collector, chosen when it's built: with 0028 and later it's Satori, and nothing
-at run time switches back. For the stock collector, build from a folder holding only 0001–0027
+A runtime has one collector, chosen when it's built: with 0027 and later it's Satori, and nothing
+at run time switches back. For the stock collector, build from a folder holding only 0001–0026
 (`-PatchDir`). sbox's launchers set both collectors' settings and each reads only its own.
 
 ## Building

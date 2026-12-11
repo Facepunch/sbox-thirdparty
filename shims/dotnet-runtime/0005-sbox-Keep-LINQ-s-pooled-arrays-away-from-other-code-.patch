@@ -11,19 +11,19 @@ fewer elements than Count said and leave the previous renter's data in the resul
 collection does the latter too when another thread shrinks it between Count and CopyTo.
 
 These operators now add each source with AddRangeWithoutCopyTo. An exact T[] or List<T> still goes to
-AddRange, which copies it from its span, and a sequence that isn't an ICollection<T> is still
-enumerated. Any other ICollection<T>, framework or not, copies itself into a new zeroed array that holds
-nothing else, and the builder copies from that array's span. No array of the builder's reaches a CopyTo,
-and what a CopyTo leaves unwritten is default rather than another renter's data. This is as fast as or
-faster than before for framework collections: AddRange enumerated a collection through IEnumerable<T>
-whenever it didn't fit the current segment.
+AddRange, which copies it from its span. Every other source, an ICollection<T> or not, is enumerated
+into the builder, as stock does whenever a collection doesn't fit the current segment. The builder
+stores each element it is given and counts only those, and the enumerator never sees its arrays, so no
+other code's CopyTo is handed an array rented from ArrayPool<T>.Shared, and a collection that shrinks
+while it is read leaves no stale data in the result. Allocation is the same as stock's; a collection
+whose CopyTo throws now works where stock threw.
 ---
- .../src/System/Linq/Concat.SpeedOpt.cs        | 53 ++++++++++++++++++-
- .../src/System/Linq/SelectMany.SpeedOpt.cs    |  4 +-
- 2 files changed, 54 insertions(+), 3 deletions(-)
+ .../src/System/Linq/Concat.SpeedOpt.cs        | 30 ++++++++++++++++++-
+ .../src/System/Linq/SelectMany.SpeedOpt.cs    |  4 +--
+ 2 files changed, 31 insertions(+), 3 deletions(-)
 
 diff --git a/src/libraries/System.Linq/src/System/Linq/Concat.SpeedOpt.cs b/src/libraries/System.Linq/src/System/Linq/Concat.SpeedOpt.cs
-index 4435bb031a0..7ec4a1de174 100644
+index 4435bb031a0..61437f80f08 100644
 --- a/src/libraries/System.Linq/src/System/Linq/Concat.SpeedOpt.cs
 +++ b/src/libraries/System.Linq/src/System/Linq/Concat.SpeedOpt.cs
 @@ -3,6 +3,7 @@
@@ -43,7 +43,7 @@ index 4435bb031a0..7ec4a1de174 100644
                  }
  
                  TSource[] result = builder.ToArray();
-@@ -386,5 +387,55 @@ public override List<TSource> ToList()
+@@ -386,5 +387,32 @@ public override List<TSource> ToList()
                  return list;
              }
          }
@@ -57,9 +57,9 @@ index 4435bb031a0..7ec4a1de174 100644
 +        /// CopyTo, straight into an array rented from the shared <see cref="Buffers.ArrayPool{T}"/>. That CopyTo can be
 +        /// anyone's: it could keep the array after the pool has handed it to another renter, or write fewer elements than
 +        /// Count said and leave the previous renter's data in the result, as a framework collection does when another thread
-+        /// shrinks it in between. So every such collection, the framework's too, copies itself into a new array that holds
-+        /// nothing else, and the builder copies from that array's span. Arrays and lists are still copied from their spans,
-+        /// and other sequences enumerated.
++        /// shrinks it in between. So every such collection, the framework's too, is enumerated into the builder, which stores
++        /// each element it is given and counts only those; the enumerator never sees the builder's arrays. Arrays and lists
++        /// are still copied from their spans.
 +        /// </remarks>
 +        [MethodImpl(MethodImplOptions.AggressiveInlining)]
 +        private static void AddRangeWithoutCopyTo<T>(ref SegmentedArrayBuilder<T> builder, IEnumerable<T> source)
@@ -69,33 +69,10 @@ index 4435bb031a0..7ec4a1de174 100644
 +            {
 +                builder.AddRange(source);
 +            }
-+            else if (source is ICollection<T> collection)
-+            {
-+                AddCopyOf(ref builder, collection);
-+            }
 +            else
 +            {
 +                builder.AddNonICollectionRange(source);
 +            }
-+        }
-+
-+        [MethodImpl(MethodImplOptions.NoInlining)]
-+        private static void AddCopyOf<T>(ref SegmentedArrayBuilder<T> builder, ICollection<T> collection) =>
-+            builder.AddRange(CopyOf(collection));
-+
-+        /// <summary>Copies <paramref name="collection"/> into a new array that holds nothing else.</summary>
-+        private static T[] CopyOf<T>(ICollection<T> collection)
-+        {
-+            int count = collection.Count;
-+            if (count == 0)
-+            {
-+                return [];
-+            }
-+
-+            // Zeroed, unlike GC.AllocateUninitializedArray: whatever CopyTo leaves unwritten is default, not old memory
-+            T[] copy = new T[count];
-+            collection.CopyTo(copy, 0);
-+            return copy;
 +        }
      }
  }
