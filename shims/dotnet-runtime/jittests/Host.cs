@@ -36,6 +36,13 @@ public static class Host
             return 2;
         }
 
+        // The racing tests return a pass at once on one processor, where nothing can race: that's no pass here
+        if (Environment.ProcessorCount < 2)
+        {
+            Console.Error.WriteLine($"error: {Environment.ProcessorCount} processor(s); the tests need 2 or more to race");
+            return 3;
+        }
+
         Console.WriteLine($"{args[0]} on {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription} ({typeof(object).Assembly.Location})");
         return (int)test.Invoke(null, null);
     }

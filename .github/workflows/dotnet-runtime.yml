@@ -418,7 +418,8 @@ jobs:
           echo "Building the checks with the SDK in $sdk_root ($(ls -d "$sdk_root"/sdk/11.* | tr '\n' ' '))"
           echo "CHECK_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
 
-      # Runs shims/dotnet-runtime/smoke on the layout's dotnet: it checks the runtime is the layout's,
+      # Runs shims/dotnet-runtime/smoke on the layout's dotnet: it checks the runtime is the layout's and the
+      # patched build (Satori, CoreLib carrying the tree's commit, the sandbox entry point in the VM),
       # allocates from every core, collects with large objects alive and uses a few libraries, without
       # crypto, ICU or network, which a bare container lacks. Linux runs it in the Steam Runtime 4 SDK
       # sbox builds in and on Ubuntu 20.04 (glibc 2.31) too. Every run goes ahead before the step fails,
@@ -442,6 +443,8 @@ jobs:
           # A Windows path on Windows, for the app's own check of where its runtime came from
           layout=$(cd out/dotnet && { pwd -W 2> /dev/null || pwd; })
           app="$work/app/Smoke.dll"
+          # The commit the tree was built at, which CoreLib's version must carry
+          commit=$(git -c safe.directory='*' -C "$RT_ROOT/runtime" rev-parse HEAD)
           failed=0
           run() {
             local label=$1 rc why
@@ -462,7 +465,7 @@ jobs:
             fi
           }
 
-          run "$RUNNER_OS runner" env -u DOTNET_ROOT "$layout/dotnet$exe" "$app" "$layout"
+          run "$RUNNER_OS runner" env -u DOTNET_ROOT "$layout/dotnet$exe" "$app" "$layout" "$commit"
           if [ "$RUNNER_OS" = Linux ]; then
             for image in "$STEAMRT_IMAGE" ubuntu:20.04; do
               if ! docker pull --quiet "$image" > /dev/null; then
@@ -471,7 +474,7 @@ jobs:
                 continue
               fi
               run "$image" docker run --rm -v "$layout:$layout:ro" -v "$work/app:$work/app:ro" "$image" \
-                sh -c 'grep PRETTY_NAME /etc/os-release; ldd --version | head -n 1; exec "$0" "$@"' "$layout/dotnet" "$app" "$layout"
+                sh -c 'grep PRETTY_NAME /etc/os-release; ldd --version | head -n 1; exec "$0" "$@"' "$layout/dotnet" "$app" "$layout" "$commit"
             done
           fi
           exit $failed
@@ -480,7 +483,8 @@ jobs:
       # compiled from the patched tree into shims/dotnet-runtime/jittests and run one per process on the
       # layout's dotnet: with tiering off, at default tiering, and on win64 precompiled by the crossgen2 laid
       # out beside the runtime (with tiering off, so its code is what runs). Each returns 100 on a pass and
-      # takes about 2 seconds. Runs even when the smoke test failed; every test runs before the step fails.
+      # takes about 2 seconds, and fails on a host with one processor, where the racing tests can't race.
+      # Runs even when the smoke test failed; every test runs before the step fails.
       - name: JIT regression tests
         if: ${{ !cancelled() && env.CHECK_SDK_ROOT != '' }}
         shell: bash
@@ -505,8 +509,12 @@ jobs:
           layout=$(cd out/dotnet && { pwd -W 2> /dev/null || pwd; })
           framework=$(ls -d "$layout"/shared/Microsoft.NETCore.App/*)
           tests=$(env -u DOTNET_ROOT "$layout/dotnet$exe" "$work/app/JitTests.dll" | tr -d '\r')
-          [ -n "$tests" ] || { echo "::error::The JIT regression test app lists no tests"; exit 1; }
           echo "Tests: $(echo $tests)"
+          # The series' tests by name, so one that goes missing fails the step; new ones run too
+          for expected in JaggedLoopCloneRace JaggedLoopCloneSelfWrite RacyArrayLengthCse RacyCovariantStoreCse \
+            RacyLoopTripCount RacyRelopRbo RacySpanAddressCse RacyStackArray RacyStoreForwarding; do
+            grep -qx "$expected" <<<"$tests" || { echo "::error::The JIT regression tests have no $expected"; exit 1; }
+          done
 
           failed=0
 

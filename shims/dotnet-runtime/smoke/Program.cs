@@ -1,9 +1,13 @@
-// Checks that a layout's runtime loads and works: that it's the one in the layout, that the JIT and the
-// collector cope with allocation from several threads and large objects, and that the libraries' native
-// parts load. Touches no crypto, ICU or network, which a bare container lacks.
+// Checks that a layout's runtime loads and works: that it's the one in the layout and the patched build
+// (Satori is its collector, CoreLib carries the commit it was built from, the VM has the sandbox entry
+// point), that the JIT and the collector cope with allocation from several threads and large objects,
+// and that the libraries' native parts load. Touches no crypto, ICU or network, which a bare container lacks.
+//
+//   dotnet Smoke.dll <layout> <commit the runtime was built from>
 using System.Reflection;
 using System.Runtime;
 using System.Runtime.InteropServices;
+using System.Runtime.Loader;
 using System.Text;
 using System.Text.Json;
 
@@ -13,18 +17,43 @@ var folder = Path.GetDirectoryName( coreLib.Location )!;
 Console.WriteLine( $"{RuntimeInformation.FrameworkDescription}, CoreLib {version}, from {folder}" );
 Console.WriteLine( $"{RuntimeInformation.OSDescription}, {RuntimeInformation.RuntimeIdentifier}, {Environment.ProcessorCount} processors" );
 
-if ( args.Length > 0 )
+if ( args.Length < 2 )
 {
-	var layout = Path.GetFullPath( args[0] ).TrimEnd( Path.DirectorySeparatorChar ) + Path.DirectorySeparatorChar;
-	if ( !folder.StartsWith( layout, StringComparison.OrdinalIgnoreCase ) )
-	{
-		Console.Error.WriteLine( $"error: the runtime came from {folder}, not from {layout}" );
-		return 1;
-	}
+	Console.Error.WriteLine( "error: usage: Smoke.dll <layout> <commit the runtime was built from>" );
+	return 2;
 }
 
-foreach ( var (name, value) in GC.GetConfigurationVariables().OrderBy( v => v.Key ) )
+var layout = Path.GetFullPath( args[0] ).TrimEnd( Path.DirectorySeparatorChar ) + Path.DirectorySeparatorChar;
+if ( !folder.StartsWith( layout, StringComparison.OrdinalIgnoreCase ) )
+{
+	Console.Error.WriteLine( $"error: the runtime came from {folder}, not from {layout}" );
+	return 1;
+}
+
+// CoreLib's informational version ends with +<commit> (DotNetUseShippingVersions)
+if ( !version.EndsWith( "+" + args[1].Trim(), StringComparison.OrdinalIgnoreCase ) )
+{
+	Console.Error.WriteLine( $"error: CoreLib's version {version} doesn't carry the commit {args[1]}" );
+	return 1;
+}
+
+var gcSettings = GC.GetConfigurationVariables();
+foreach ( var (name, value) in gcSettings.OrderBy( v => v.Key ) )
 	Console.WriteLine( $"  GC {name} = {value}" );
+
+// Satori lists a setting of its own; the stock collector has none of that name
+if ( !gcSettings.ContainsKey( "SatoriGC" ) )
+{
+	Console.Error.WriteLine( "error: the collector isn't Satori (GC.GetConfigurationVariables has no SatoriGC)" );
+	return 1;
+}
+
+// The host's entry point for marking a context sandboxed, looked up but not called
+if ( typeof( AssemblyLoadContext ).GetMethod( "MarkSandboxed", BindingFlags.Instance | BindingFlags.NonPublic, Type.EmptyTypes ) is null )
+{
+	Console.Error.WriteLine( "error: AssemblyLoadContext has no MarkSandboxed: the runtime isn't the patched build" );
+	return 1;
+}
 
 // Small objects from every core at once, kept alive in batches so some survive a collection
 Parallel.For( 0, Environment.ProcessorCount, worker =>
