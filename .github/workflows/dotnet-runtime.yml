@@ -274,18 +274,22 @@ jobs:
       - name: Stamp the run
         shell: pwsh
         run: |
-          $stamp = "sbox-thirdparty $env:GITHUB_SHA $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          # The release job checks that all of a platform's archives carry this one line
+          $stamp = "sbox-thirdparty $env:GITHUB_SHA $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID attempt $env:GITHUB_RUN_ATTEMPT"
           Add-Content -Path out/dotnet/sbox-runtime.txt -Value $stamp
           if ( Test-Path out/crossgen2 ) { Add-Content -Path out/crossgen2/sbox-runtime.txt -Value $stamp }
+          # The symbols carry the layout's note beside their dotnet/
+          Copy-Item out/dotnet/sbox-runtime.txt out/symbols/sbox-runtime.txt
 
-      # The runtime as dotnet/, crossgen2 as crossgen2/, the symbols as dotnet/ to lay over the runtime
+      # The runtime as dotnet/, crossgen2 as crossgen2/, the symbols as dotnet/ to lay over the runtime (with
+      # the layout's sbox-runtime.txt beside it)
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Compress-Archive -Path out\dotnet -DestinationPath "$env:ARCHIVE.zip"
           Compress-Archive -Path out\crossgen2 -DestinationPath "$env:ARCHIVE-crossgen2.zip"
-          Compress-Archive -Path out\symbols\dotnet -DestinationPath "$env:ARCHIVE-symbols.zip"
+          Compress-Archive -Path out\symbols\dotnet, out\symbols\sbox-runtime.txt -DestinationPath "$env:ARCHIVE-symbols.zip"
           Get-ChildItem "$env:ARCHIVE*" | Format-Table Name, @{ n = 'MB'; e = { [math]::Round( $_.Length / 1MB, 1 ) } }
 
       # COPYFILE_DISABLE keeps macOS's tar from adding ._ metadata files
@@ -293,7 +297,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           COPYFILE_DISABLE=1 tar -czf "$ARCHIVE.tar.gz" -C out dotnet
-          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE-symbols.tar.gz" -C out/symbols dotnet
+          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE-symbols.tar.gz" -C out/symbols dotnet sbox-runtime.txt
           ls -l "$ARCHIVE"*
 
       # Each archive the platform promises, by name: the upload below only fails when it finds none at all
@@ -558,10 +562,119 @@ jobs:
         shell: bash
         run: df -h
 
+  # Publishes what this run built, once it's checked. Before it touches the release, every platform the run
+  # built must have each archive it promises, all of a platform's from the one build job (their run stamps
+  # match). A new version is published as a draft, filled, and then made public, so it appears whole; its
+  # tag is made on the commit the run built. A version that's already released gets each new asset under
+  # a temporary name, then the old one deleted and the new one renamed (a gap of one API call per asset),
+  # symbols and crossgen2 before the runtime archives, and release.json (which run and commit each
+  # platform's assets are from) last; its tag stays where it is. One publisher of a version runs at a time.
   release:
     needs: [setup, build]
     if: github.event_name == 'push' || inputs.publish
-    uses: ./.github/workflows/_release.yml
-    with:
-      release_tag: ${{ needs.setup.outputs.release_tag }}
-      display_name: "dotnet-runtime ${{ needs.setup.outputs.lib_version }}"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: dotnet-runtime-release-${{ needs.setup.outputs.release_tag }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.setup.outputs.release_tag }}
+      VERSION: ${{ needs.setup.outputs.lib_version }}
+      MATRIX: ${{ needs.setup.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: shims/dotnet-runtime/release-set.py
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: dotnet-runtime-*
+          merge-multiple: true
+
+      - name: Check the set
+        run: |
+          platforms=$(jq -r '[.include[].platform] | join(",")' <<<"$MATRIX")
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          mkdir -p release
+          # The release's current release.json, to keep the platforms this run didn't build
+          status=0
+          gh release download "$RELEASE_TAG" --pattern release.json --dir release/previous 2> release/download.txt || status=$?
+          if [ "$status" -ne 0 ] && ! grep -qiE 'release not found|no assets? (to download|match)' release/download.txt; then
+            cat release/download.txt
+            echo "::error::Couldn't read the release's release.json; nothing was published"
+            exit 1
+          fi
+          python3 -I shims/dotnet-runtime/release-set.py --artifacts artifacts --version "$VERSION" --platforms "$platforms" \
+            --stamp-prefix "sbox-thirdparty $GITHUB_SHA $run_url attempt " \
+            --order release/order.txt --manifest-in release/previous/release.json --manifest-out release/release.json \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --commit "$GITHUB_SHA" --run-url "$run_url"
+          cat release/release.json
+
+      - name: Publish
+        run: |
+          set -euo pipefail
+          api() { gh api "$@"; }
+
+          # Whether the release is published: only a 404 means it isn't (the tag lookup doesn't see drafts)
+          if release=$(api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" 2> release/lookup.txt); then
+            exists=1
+          elif grep -q 'HTTP 404' release/lookup.txt; then
+            exists=0
+          else
+            cat release/lookup.txt
+            echo "::error::Couldn't look up release $RELEASE_TAG; nothing was published"
+            exit 1
+          fi
+
+          if [ "$exists" = 0 ]; then
+            # Drafts of this version a publish that died left behind
+            api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.draft and .tag_name == \"$RELEASE_TAG\") | .id" |
+              while read -r stale; do api -X DELETE "repos/$GH_REPO/releases/$stale"; done
+
+            # A new version appears whole: a draft until every asset is on it, its tag on the commit this run built
+            gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
+              --title "dotnet-runtime $VERSION" --notes ""
+            while IFS= read -r name; do
+              gh release upload "$RELEASE_TAG" "artifacts/$name"
+            done < release/order.txt
+            gh release upload "$RELEASE_TAG" release/release.json
+            gh release edit "$RELEASE_TAG" --draft=false
+            echo "Published $RELEASE_TAG"
+            exit 0
+          fi
+
+          # A published version keeps its tag where it is; release.json names the commit each platform's assets are from
+          id=$(jq -r .id <<<"$release")
+          echo "Replacing the assets of $RELEASE_TAG (release $id, tag made from $(jq -r .target_commitish <<<"$release"))"
+          assets() { api --paginate "repos/$GH_REPO/releases/$id/assets" --jq '.[] | "\(.id) \(.name)"'; }
+
+          # Temporary assets a run that died left behind
+          assets | while read -r asset name; do
+            case "$name" in *.uploading-*) api -X DELETE "repos/$GH_REPO/releases/assets/$asset" ;; esac
+          done
+
+          # Each new asset goes up under a temporary name; the old one goes only once the new one is there
+          mkdir -p release/upload
+          replace() {
+            local source=$1 name temp old new
+            name=$(basename "$source")
+            temp="$name.uploading-$GITHUB_RUN_ID"
+            cp "$source" "release/upload/$temp"
+            gh release upload "$RELEASE_TAG" "release/upload/$temp"
+            rm "release/upload/$temp"
+            old=$(assets | awk -v n="$name" '$2 == n { print $1 }')
+            new=$(assets | awk -v n="$temp" '$2 == n { print $1 }')
+            [ -n "$new" ] || { echo "::error::$temp didn't arrive"; exit 1; }
+            if [ -n "$old" ]; then api -X DELETE "repos/$GH_REPO/releases/assets/$old" > /dev/null; fi
+            api -X PATCH "repos/$GH_REPO/releases/assets/$new" -f name="$name" > /dev/null
+            echo "Replaced $name"
+          }
+          while IFS= read -r name; do
+            replace "artifacts/$name"
+          done < release/order.txt
+          replace release/release.json
