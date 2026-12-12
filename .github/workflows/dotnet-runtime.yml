@@ -7,8 +7,10 @@ name: Build dotnet-runtime
 # the licenses and sbox-runtime.txt), which sbox installs as game/bin/dotnet.
 #
 # The version is the runtime tag plus the series: <tag>-p<patch count>-<hash>, the hash being the first
-# 8 hex digits of the SHA-256 of `git ls-files -s -- 'shims/dotnet-runtime/*.patch'` (every patch's
-# name and content). A changed series is a new release. Re-running the same series replaces the assets
+# 8 hex digits of the SHA-256 of `git ls-files -s -- ':(glob)shims/dotnet-runtime/*.patch'` (every
+# patch's name and content). The series is the *.patch files directly in shims/dotnet-runtime, in name
+# order, here and in both build scripts; a .patch file below that folder fails the run. A changed series
+# is a new release. Re-running the same series replaces the assets
 # in place, which sbox picks up when RemoteDeps' Rebuild is bumped. A pushed tag must name the series of
 # the commit it's on.
 #
@@ -75,8 +77,15 @@ jobs:
           INPUT_VERSION: ${{ inputs.lib_version }}
           INPUT_PLATFORM: ${{ inputs.platform }}
         run: |
-          count=$(git ls-files -- 'shims/dotnet-runtime/*.patch' | wc -l | tr -d ' ')
-          hash=$(git ls-files -s -- 'shims/dotnet-runtime/*.patch' | sha256sum | cut -c1-8)
+          # The series: the .patch files directly in shims/dotnet-runtime (glob magic: * doesn't cross /),
+          # in git's byte order of names, which is the order the build scripts apply them in
+          nested=$(git ls-files -- ':(glob)shims/dotnet-runtime/**/*.patch' | grep -v '^shims/dotnet-runtime/[^/]*$' || true)
+          if [ -n "$nested" ]; then
+            echo "::error::Patches below shims/dotnet-runtime aren't part of the series and would be ignored: $nested"
+            exit 1
+          fi
+          count=$(git ls-files -- ':(glob)shims/dotnet-runtime/*.patch' | wc -l | tr -d ' ')
+          hash=$(git ls-files -s -- ':(glob)shims/dotnet-runtime/*.patch' | sha256sum | cut -c1-8)
           if [ "$EVENT" = "push" ]; then
             V="${REF_NAME#dotnet-runtime-}"
             T="${V%-p*-*}"

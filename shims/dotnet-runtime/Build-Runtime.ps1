@@ -76,7 +76,13 @@ $PatchDir = (Resolve-Path $PatchDir).Path
 #
 # Check out the tag and apply the patches
 #
-$patches = @( Get-ChildItem -Path $PatchDir -Filter *.patch -File | Sort-Object Name )
+# The series: the .patch files directly in -PatchDir, in ordinal order of their names, as the workflow's
+# version hash takes them; one below it would be left out, so it's an error
+$nested = @( Get-ChildItem -Path $PatchDir -Directory | ForEach-Object { Get-ChildItem -Path $_.FullName -Recurse -File -Filter *.patch } | Where-Object Extension -eq '.patch' )
+if ( $nested.Count -gt 0 ) { throw "$($nested[0].FullName) is below $PatchDir, where it isn't part of the series" }
+$patchNames = [string[]]@( Get-ChildItem -Path $PatchDir -Filter *.patch -File | Where-Object Extension -eq '.patch' | ForEach-Object Name )
+[Array]::Sort( $patchNames, [StringComparer]::Ordinal )
+$patches = @( $patchNames | ForEach-Object { Get-Item -LiteralPath (Join-Path $PatchDir $_) } )
 if ( -not $SkipCheckout )
 {
 	if ( Invoke-Git status --porcelain --untracked-files=no ) { throw "$RuntimeRepo has uncommitted changes; commit or discard them first" }

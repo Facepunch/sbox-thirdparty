@@ -84,11 +84,14 @@ g() { git -C "$repo" "$@"; }
 #
 # Check out the tag and apply the patches
 #
-# The names start with their number, so the glob's order is the series' order in any locale
+# The series: the .patch files directly in the patch folder, in byte order of their names (LC_ALL=C), as
+# the workflow's version hash takes them; one below it would be left out, so it's an error
+nested="$(find "$patch_dir" -mindepth 2 -type f -name '*.patch' | head -n 1)"
+[ -z "$nested" ] || die "$nested is below $patch_dir, where it isn't part of the series"
 patches=()
-for patch in "$patch_dir"/*.patch; do
-	[ -f "$patch" ] && patches+=("$patch")
-done
+while IFS= read -r patch; do
+	patches+=("$patch")
+done < <(find "$patch_dir" -mindepth 1 -maxdepth 1 -type f -name '*.patch' | LC_ALL=C sort)
 
 if [ "$skip_checkout" = 0 ]; then
 	[ -z "$(g status --porcelain --untracked-files=no)" ] || die "$repo has uncommitted changes; commit or discard them first"
