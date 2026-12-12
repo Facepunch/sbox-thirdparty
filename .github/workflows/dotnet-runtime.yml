@@ -12,6 +12,12 @@ name: Build dotnet-runtime
 # in place, which sbox picks up when RemoteDeps' Rebuild is bumped. A pushed tag must name the series of
 # the commit it's on.
 #
+# Beside each runtime archive, from the same build job: <archive>-crossgen2 (the build's Crossgen2 pack as
+# crossgen2/: tools/crossgen2, a NativeAOT executable, and the JITs it loads, all with the patches; win64
+# always, the others when their build makes the pack) and <archive>-symbols (dotnet/ with the symbol file
+# of every binary in the layout, matched to it by identity: PDBs, .dbg or .dwarf, and the managed
+# assemblies' portable PDBs). The engine's download of <archive>.zip|tar.gz is unaffected.
+#
 # Linux builds the way official .NET does: in Microsoft's cross-build image, against its Ubuntu 18.04
 # rootfs, so the runtime needs glibc 2.27 and nothing newer. macOS builds on the image dotnet/runtime's
 # own CI uses. Every layout is checked and runs a small app (shims/dotnet-runtime/smoke) before it can
@@ -202,6 +208,8 @@ jobs:
           & "$env:GITHUB_WORKSPACE\shims\dotnet-runtime\Build-Runtime.ps1" `
             -RuntimeRepo "$env:RT_ROOT/runtime" `
             -OutputDir "$env:GITHUB_WORKSPACE\out\dotnet" `
+            -Crossgen2Dir "$env:GITHUB_WORKSPACE\out\crossgen2" `
+            -SymbolsDir "$env:GITHUB_WORKSPACE\out\symbols\dotnet" `
             -Tag $env:RUNTIME_TAG `
             -ExtraBuildArgs '-bl'
 
@@ -225,6 +233,8 @@ jobs:
               "$GITHUB_WORKSPACE/shims/dotnet-runtime/build-runtime.sh" \
               --runtime-repo "$RT_ROOT/runtime" \
               --output-dir "$GITHUB_WORKSPACE/out/dotnet" \
+              --crossgen2-dir "$GITHUB_WORKSPACE/out/crossgen2" \
+              --symbols-dir "$GITHUB_WORKSPACE/out/symbols/dotnet" \
               --tag "$RUNTIME_TAG" \
               -- -bl
           # The container ran as root
@@ -251,6 +261,8 @@ jobs:
           bash shims/dotnet-runtime/build-runtime.sh \
             --runtime-repo "$RT_ROOT/runtime" \
             --output-dir "$GITHUB_WORKSPACE/out/dotnet" \
+            --crossgen2-dir "$GITHUB_WORKSPACE/out/crossgen2" \
+            --symbols-dir "$GITHUB_WORKSPACE/out/symbols/dotnet" \
             --tag "$RUNTIME_TAG" \
             -- -bl
 
@@ -260,22 +272,37 @@ jobs:
       #
       - name: Stamp the run
         shell: pwsh
-        run: Add-Content -Path out/dotnet/sbox-runtime.txt -Value "sbox-thirdparty $env:GITHUB_SHA $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+        run: |
+          $stamp = "sbox-thirdparty $env:GITHUB_SHA $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          Add-Content -Path out/dotnet/sbox-runtime.txt -Value $stamp
+          if ( Test-Path out/crossgen2 ) { Add-Content -Path out/crossgen2/sbox-runtime.txt -Value $stamp }
 
+      # The runtime as dotnet/, crossgen2 as crossgen2/, the symbols as dotnet/ to lay over the runtime
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path out\dotnet -DestinationPath "$env:ARCHIVE.zip"
+        run: |
+          Compress-Archive -Path out\dotnet -DestinationPath "$env:ARCHIVE.zip"
+          Compress-Archive -Path out\crossgen2 -DestinationPath "$env:ARCHIVE-crossgen2.zip"
+          Compress-Archive -Path out\symbols\dotnet -DestinationPath "$env:ARCHIVE-symbols.zip"
+          Get-ChildItem "$env:ARCHIVE*" | Format-Table Name, @{ n = 'MB'; e = { [math]::Round( $_.Length / 1MB, 1 ) } }
 
       # COPYFILE_DISABLE keeps macOS's tar from adding ._ metadata files
       - name: Package (Unix)
         if: runner.os != 'Windows'
-        run: COPYFILE_DISABLE=1 tar -czf "$ARCHIVE.tar.gz" -C out dotnet
+        run: |
+          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE.tar.gz" -C out dotnet
+          if [ -d out/crossgen2 ]; then COPYFILE_DISABLE=1 tar -czf "$ARCHIVE-crossgen2.tar.gz" -C out crossgen2; fi
+          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE-symbols.tar.gz" -C out/symbols dotnet
+          ls -l "$ARCHIVE"*
 
       - uses: actions/upload-artifact@v4
         with:
           name: dotnet-runtime-${{ matrix.platform }}
-          path: ${{ env.ARCHIVE }}.*
+          path: |
+            ${{ env.ARCHIVE }}.*
+            ${{ env.ARCHIVE }}-crossgen2.*
+            ${{ env.ARCHIVE }}-symbols.*
           if-no-files-found: error
           compression-level: 0
 
