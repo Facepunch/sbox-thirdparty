@@ -12,18 +12,19 @@ name: Build dotnet-runtime
 # in place, which sbox picks up when RemoteDeps' Rebuild is bumped. A pushed tag must name the series of
 # the commit it's on.
 #
-# Beside each runtime archive, from the same build job: <archive>-crossgen2 (the build's Crossgen2 pack as
-# crossgen2/: tools/crossgen2, a NativeAOT executable, and the JITs it loads, all with the patches; win64
-# always, the others when their build makes the pack) and <archive>-symbols (dotnet/ with the symbol file
-# of every binary in the layout, matched to it by identity: PDBs, .dbg or .dwarf, and the managed
-# assemblies' portable PDBs). The engine's download of <archive>.zip|tar.gz is unaffected.
+# Beside each runtime archive, from the same build job: <archive>-symbols (dotnet/ with the symbol file of
+# every binary in the layout, matched to it by identity: PDBs, .dbg or .dwarf, and the managed assemblies'
+# portable PDBs) and, on win64 only, where sbox precompiles, <archive>-crossgen2 (the build's Crossgen2
+# pack as crossgen2/: tools/crossgen2.exe, a NativeAOT executable, and the JITs it loads, all with the
+# patches). A platform publishes every archive it promises or the job fails. The engine's download of
+# <archive>.zip|tar.gz is unaffected.
 #
 # Linux builds the way official .NET does: in Microsoft's cross-build image, against its Ubuntu 18.04
 # rootfs, so the runtime needs glibc 2.27 and nothing newer. macOS builds on the image dotnet/runtime's
 # own CI uses. Every layout is checked and runs a small app (shims/dotnet-runtime/smoke) before it can
 # be published; Linux's also in the Steam Runtime 4 SDK sbox builds in and on Ubuntu 20.04. Each
 # platform also runs the series' JIT regression tests (shims/dotnet-runtime/jittests, compiled from the
-# patched tree) with tiering off and at default tiering, and again precompiled by its crossgen2.
+# patched tree) with tiering off and at default tiering, and win64 again precompiled by its crossgen2.
 #
 # Expect 2-4 hours per platform. `platform` builds one platform, and `publish` off builds without
 # releasing. A failed build uploads its logs (binlog, CMake configure logs) as <platform>-logs.
@@ -235,7 +236,6 @@ jobs:
               "$GITHUB_WORKSPACE/shims/dotnet-runtime/build-runtime.sh" \
               --runtime-repo "$RT_ROOT/runtime" \
               --output-dir "$GITHUB_WORKSPACE/out/dotnet" \
-              --crossgen2-dir "$GITHUB_WORKSPACE/out/crossgen2" \
               --symbols-dir "$GITHUB_WORKSPACE/out/symbols/dotnet" \
               --tag "$RUNTIME_TAG" \
               -- -bl
@@ -263,7 +263,6 @@ jobs:
           bash shims/dotnet-runtime/build-runtime.sh \
             --runtime-repo "$RT_ROOT/runtime" \
             --output-dir "$GITHUB_WORKSPACE/out/dotnet" \
-            --crossgen2-dir "$GITHUB_WORKSPACE/out/crossgen2" \
             --symbols-dir "$GITHUB_WORKSPACE/out/symbols/dotnet" \
             --tag "$RUNTIME_TAG" \
             -- -bl
@@ -294,9 +293,21 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           COPYFILE_DISABLE=1 tar -czf "$ARCHIVE.tar.gz" -C out dotnet
-          if [ -d out/crossgen2 ]; then COPYFILE_DISABLE=1 tar -czf "$ARCHIVE-crossgen2.tar.gz" -C out crossgen2; fi
           COPYFILE_DISABLE=1 tar -czf "$ARCHIVE-symbols.tar.gz" -C out/symbols dotnet
           ls -l "$ARCHIVE"*
+
+      # Each archive the platform promises, by name: the upload below only fails when it finds none at all
+      - name: Require every archive
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            promised=("$ARCHIVE.zip" "$ARCHIVE-crossgen2.zip" "$ARCHIVE-symbols.zip")
+          else
+            promised=("$ARCHIVE.tar.gz" "$ARCHIVE-symbols.tar.gz")
+          fi
+          for archive in "${promised[@]}"; do
+            [ -s "$archive" ] || { echo "::error::$archive is missing or empty"; exit 1; }
+          done
 
       - uses: actions/upload-artifact@v4
         with:
@@ -454,8 +465,8 @@ jobs:
 
       # The series' own JIT regression tests (src/tests/JIT/Regression/JitBlue/Racy* and JaggedLoopClone*),
       # compiled from the patched tree into shims/dotnet-runtime/jittests and run one per process on the
-      # layout's dotnet: with tiering off, at default tiering, and precompiled by the crossgen2 laid out
-      # beside the runtime (with tiering off, so its code is what runs). Each returns 100 on a pass and
+      # layout's dotnet: with tiering off, at default tiering, and on win64 precompiled by the crossgen2 laid
+      # out beside the runtime (with tiering off, so its code is what runs). Each returns 100 on a pass and
       # takes about 2 seconds. Runs even when the smoke test failed; every test runs before the step fails.
       - name: JIT regression tests
         if: ${{ !cancelled() && env.CHECK_SDK_ROOT != '' }}
@@ -484,21 +495,27 @@ jobs:
           [ -n "$tests" ] || { echo "::error::The JIT regression test app lists no tests"; exit 1; }
           echo "Tests: $(echo $tests)"
 
-          # The same app with its code precompiled by this build's crossgen2, against the layout's framework
+          failed=0
+
+          # win64 publishes crossgen2, so its compiler must precompile the same app, against the layout's
+          # framework, and the tests must pass on that code; the other platforms publish none
           r2r=
-          if [ -x "out/crossgen2/tools/crossgen2$exe" ]; then
-            cp -R "$work/app" "$work/app-r2r"
-            if out/crossgen2/tools/crossgen2$exe "$work/app/JitTests.dll" -o "$work/app-r2r/JitTests.dll" \
-              -r "$framework/*.dll" --targetos:$targetos --targetarch:$targetarch -O; then
-              r2r="$work/app-r2r/JitTests.dll"
+          if [ "${{ matrix.platform }}" = win64 ]; then
+            if [ ! -x "out/crossgen2/tools/crossgen2$exe" ]; then
+              echo "::error::No crossgen2 laid out in out/crossgen2"
+              failed=1
             else
-              echo "::error::crossgen2 failed to precompile the JIT regression tests"
+              cp -R "$work/app" "$work/app-r2r"
+              if out/crossgen2/tools/crossgen2$exe "$work/app/JitTests.dll" -o "$work/app-r2r/JitTests.dll" \
+                -r "$framework/*.dll" --targetos:$targetos --targetarch:$targetarch -O; then
+                r2r="$work/app-r2r/JitTests.dll"
+              else
+                echo "::error::crossgen2 failed to precompile the JIT regression tests"
+                failed=1
+              fi
             fi
-          else
-            echo "No crossgen2 laid out for ${{ matrix.platform }}; the precompiled run is skipped"
           fi
 
-          failed=0
           check() {
             local label=$1 rc
             shift
@@ -521,7 +538,6 @@ jobs:
               check "$test, precompiled by crossgen2" env -u DOTNET_ROOT DOTNET_TieredCompilation=0 "$layout/dotnet$exe" "$r2r" "$test"
             fi
           done
-          if [ -z "$r2r" ] && [ "${{ matrix.platform }}" = win64 ]; then failed=1; fi
           exit $failed
 
       - name: Upload the build logs

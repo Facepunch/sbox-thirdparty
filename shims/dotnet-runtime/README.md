@@ -86,20 +86,19 @@ root. A changed series is a new release, `dotnet-runtime-<version>`. Re-running 
 that release's assets, so bump `Rebuild` in sbox's `RemoteDeps`. Each asset,
 `dotnet-runtime-<version>-<platform>.zip` (win64) or `.tar.gz`, holds the layout as `dotnet/`.
 
-Two more assets per platform come from the same build job:
+More assets come from the same build job:
 
-- `dotnet-runtime-<version>-<platform>-crossgen2.zip|tar.gz` holds the build's Crossgen2 pack as
-  `crossgen2/`, whose `tools/crossgen2[.exe]` is a NativeAOT executable that compiles ReadyToRun
-  images with the patched JITs beside it. Run it directly, or point the SDK's `PublishReadyToRun`
-  at it through `PackageDirectory` on `@(ResolvedCrossgen2Pack)`; always on win64, on Linux and
-  macOS when their build makes the pack.
+- `dotnet-runtime-<version>-win64-crossgen2.zip` (win64 only, where sbox precompiles) holds the
+  build's Crossgen2 pack as `crossgen2/`, whose `tools/crossgen2.exe` is a NativeAOT executable that
+  compiles ReadyToRun images with the patched JITs beside it. Run it directly, or point the SDK's
+  `PublishReadyToRun` at it through `PackageDirectory` on `@(ResolvedCrossgen2Pack)`.
 - `dotnet-runtime-<version>-<platform>-symbols.zip|tar.gz` holds `dotnet/` with the symbol file of
   every binary in the layout at its path (PDB, `.dbg` or `.dwarf`, and each managed assembly's
   portable PDB). `runtime-symbols.py` matches each to its binary by identity, and the build fails
   when a native binary has none.
 
 The workflow also runs the series' JIT regression tests (`jittests/`, compiled from the patched
-tree) on each layout with tiering off, at default tiering, and precompiled by its crossgen2.
+tree) on each layout with tiering off and at default tiering, and on win64 precompiled by its crossgen2.
 
 Linux builds in Microsoft's cross-build image against its Ubuntu 18.04 rootfs, as official .NET
 does, so it needs glibc 2.27 or newer. The workflow checks that and also runs the layout in the

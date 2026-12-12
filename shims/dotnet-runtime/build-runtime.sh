@@ -8,14 +8,13 @@
 # ./build.sh, which adds the arguments build.cmd would.
 #
 #   build-runtime.sh --runtime-repo <clone> --output-dir <dir> [--output-dir <dir>...]
-#                    [--crossgen2-dir <dir>...] [--symbols-dir <dir>...]
+#                    [--symbols-dir <dir>...]
 #                    [--tag v11.0.1] [--patch-dir <dir>] [--configuration Release|Debug|Checked]
 #                    [--arch x64|arm64] [--skip-checkout] [--skip-build] [-- <more build.sh arguments>]
 #
-# --crossgen2-dir lays out the build's Crossgen2 pack (tools/crossgen2 and the JITs it loads, built with
-# the patches), and --symbols-dir the symbol files of the layout's binaries at their paths in the layout,
-# matched by identity (runtime-symbols.py fails when a native binary has none). A platform whose build
-# makes no Crossgen2 pack gets a warning and no crossgen2 folder.
+# --symbols-dir lays out the symbol files of the layout's binaries at their paths in the layout, matched
+# by identity (runtime-symbols.py fails when a binary has none). Crossgen2 is laid out on Windows only
+# (Build-Runtime.ps1 -Crossgen2Dir), where sbox precompiles.
 #
 # --skip-checkout rebuilds the tree as it is, --skip-build only lays out the last build. With
 # ROOTFS_DIR set, as Microsoft's cross-build images have it, the build is a --cross build against
@@ -33,7 +32,7 @@ arch=
 skip_checkout=0
 skip_build=0
 outputs=()
-crossgen2_outputs=()
+
 symbols_outputs=()
 extra=()
 
@@ -41,7 +40,7 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 		--runtime-repo) repo="$2"; shift 2 ;;
 		--output-dir) outputs+=("$2"); shift 2 ;;
-		--crossgen2-dir) crossgen2_outputs+=("$2"); shift 2 ;;
+
 		--symbols-dir) symbols_outputs+=("$2"); shift 2 ;;
 		--tag) tag="$2"; shift 2 ;;
 		--patch-dir) patch_dir="$2"; shift 2 ;;
@@ -218,34 +217,6 @@ for target in "${outputs[@]}"; do
 	done
 	echo "Laid out Microsoft.NETCore.App $version in $target"
 done
-
-# The Crossgen2 pack of this build, laid out as the pack is (tools/crossgen2, a NativeAOT executable, and
-# the JITs beside it), as Build-Runtime.ps1 does. The .nupkg keeps no file modes, so crossgen2 is made
-# executable again.
-if [ ${#crossgen2_outputs[@]} -gt 0 ]; then
-	pack="$shipping/Microsoft.NETCore.App.Crossgen2.$rid.$version.nupkg"
-	if [ ! -f "$pack" ]; then
-		echo "warning: no $(basename "$pack") under artifacts/packages/$configuration/Shipping; no crossgen2 laid out" >&2
-	else
-		command -v python3 >/dev/null || die "Laying out crossgen2 needs python3 on PATH"
-		pack_staging="$staging/crossgen2"
-		python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$pack" "$pack_staging"
-		[ -f "$pack_staging/tools/crossgen2" ] || die "$(basename "$pack") has no tools/crossgen2"
-		# NuGet's own files aren't part of the pack's content
-		rm -rf "$pack_staging/_rels" "$pack_staging/package" "$pack_staging/[Content_Types].xml" "$pack_staging"/*.nuspec
-		chmod +x "$pack_staging/tools/crossgen2"
-		{ cat "$staging/sbox-runtime.txt"; echo "crossgen2 $(basename "$pack")"; } > "$pack_staging/sbox-runtime.txt"
-		for target in "${crossgen2_outputs[@]}"; do
-			if [ -e "$target" ]; then
-				if [ ! -f "$target/tools/crossgen2" ] && [ -n "$(ls -A "$target")" ]; then die "$target isn't a crossgen2 pack; not replacing it"; fi
-				rm -rf "$target"
-			fi
-			mkdir -p "$target"
-			cp -pR "$pack_staging"/. "$target/"
-			echo "Laid out crossgen2 from $(basename "$pack") in $target"
-		done
-	fi
-fi
 
 # The symbol file of every binary in the layout (.dbg on Linux, .dwarf on macOS, and the managed
 # assemblies' portable PDBs), found among the build's outputs by its identity, at the binary's path
