@@ -232,7 +232,6 @@ if [ ${#symbols_outputs[@]} -gt 0 ]; then
 		if [ -e "$staging/$item" ]; then cp -pR "$staging/$item" "$layout_staging/"; fi
 	done
 	python3 -I "$script_dir/runtime-symbols.py" --layout "$layout_staging" --search "$repo/artifacts/bin" --output "$symbols_staging" \
-		--require-managed System.Private.CoreLib.dll --require-managed System.Linq.dll --require-managed System.Text.Json.dll --require-managed System.IO.Compression.dll \
 		|| die "The layout's binaries don't all have matching symbol files"
 	for target in "${symbols_outputs[@]}"; do
 		if [ -e "$target" ]; then

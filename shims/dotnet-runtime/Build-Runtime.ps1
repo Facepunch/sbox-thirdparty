@@ -271,7 +271,7 @@ try
 
 		$symbolsStaging = "$staging-symbols"
 		& python -I (Join-Path $PSScriptRoot 'runtime-symbols.py') --layout $staging --search (Join-Path $RuntimeRepo 'artifacts\bin') --output $symbolsStaging `
-			--prebuilt Microsoft.DiaSymReader.Native.amd64.dll --require-managed System.Private.CoreLib.dll --require-managed System.Linq.dll --require-managed System.Text.Json.dll --require-managed System.IO.Compression.dll
+			--prebuilt Microsoft.DiaSymReader.Native.amd64.dll
 		if ( $LASTEXITCODE -ne 0 ) { Remove-Item $symbolsStaging -Recurse -Force -ErrorAction SilentlyContinue; throw "The layout's binaries don't all have matching symbol files" }
 		try
 		{

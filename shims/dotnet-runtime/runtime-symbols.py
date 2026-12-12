@@ -2,7 +2,7 @@
 """Collects the symbol files that match a laid-out .NET root, from the build that made it.
 
     runtime-symbols.py --layout <dotnet root> --search <dir> [--search <dir>...] --output <dir>
-                       [--prebuilt <file name>...] [--require-managed <file name>...]
+                       [--prebuilt <file name>...]
 
 For every native binary in the layout it finds, among the files under the --search folders (the
 runtime tree's artifacts), the symbol file the binary was linked with, and copies it to --output at
@@ -15,9 +15,9 @@ the binary's path in the layout:
 For every managed assembly it copies the portable PDB whose ID the assembly's CodeView record names.
 
 Symbols that only look alike are no use to a debugger, so identity is checked, not names, and the
-script fails when a native binary has no matching symbol file. Binaries the build takes prebuilt from
-packages (--prebuilt, by file name) may go without; they are listed. A managed assembly without a
-portable PDB is a warning, or an error when it's named with --require-managed. Standard library only.
+script fails when any binary in the layout, native or managed, has no positive match, including one
+that carries no identity at all. Only binaries the build takes prebuilt from packages (--prebuilt, by file
+name) may go without; they are listed. Standard library only.
 """
 
 import argparse
@@ -259,22 +259,19 @@ def main():
     parser.add_argument("--search", action="append", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--prebuilt", action="append", default=[])
-    parser.add_argument("--require-managed", action="append", default=[])
     args = parser.parse_args()
 
     layout = os.path.abspath(args.layout)
     output = os.path.abspath(args.output)
     prebuilt = {p.lower() for p in args.prebuilt}
-    required = {p.lower() for p in args.require_managed}
     if os.path.exists(output):
         shutil.rmtree(output)
     os.makedirs(output)
 
     candidates = index_candidates(args.search)
     copied = {}
-    missing = []
-    without = []
-    managed_missing = []
+    # Every binary without a positive match: (path in the layout, why)
+    unmatched = []
     native = managed = 0
 
     def copy(rel_dir, source, name):
@@ -295,14 +292,20 @@ def main():
 
             if head[:2] == b"MZ":
                 with open(path, "rb") as f:
-                    info = pe_info(f.read())
+                    try:
+                        info = pe_info(f.read())
+                    except (struct.error, ValueError, IndexError):
+                        info = None
                 if info is None:
+                    native += 1
+                    unmatched.append((rel, "an MZ file that isn't a readable PE image"))
                     continue
                 is_managed, records = info
                 if is_managed:
                     managed += 1
                     portable = [r for r in records if r[3]]
                     if not portable:
+                        unmatched.append((rel, "a managed assembly with no portable PDB record"))
                         continue
                     guid, _, pdb, _, stamp = portable[0]
                     want = guid.bytes_le + struct.pack("<I", stamp)
@@ -311,12 +314,12 @@ def main():
                     if match:
                         copy(rel_dir, match, pdb_name)
                     else:
-                        managed_missing.append(rel)
+                        unmatched.append((rel, "no portable PDB %s with ID %s" % (pdb_name, want.hex())))
                     continue
                 native += 1
                 records = [r for r in records if not r[3]]
                 if not records:
-                    without.append(rel)
+                    unmatched.append((rel, "a native PE with no CodeView record"))
                     continue
                 guid, age, pdb, _, _ = records[0]
                 pdb_name = os.path.basename(pdb.replace("\\", "/"))
@@ -324,57 +327,50 @@ def main():
                 if match:
                     copy(rel_dir, match, pdb_name)
                 else:
-                    missing.append("%s (%s %s/%d)" % (rel, pdb_name, guid, age))
+                    unmatched.append((rel, "no PDB %s with GUID %s and age %d" % (pdb_name, guid, age)))
 
             elif head == b"\x7fELF":
                 native += 1
                 build_id = elf_build_id(path)
                 if not build_id:
-                    without.append(rel)
+                    unmatched.append((rel, "an ELF file with no GNU build ID"))
                     continue
                 symbol = name + ".dbg"
                 match = first_match(candidates.get(symbol.lower(), []), build_id, elf_build_id)
                 if match:
                     copy(rel_dir, match, symbol)
                 else:
-                    missing.append("%s (%s, build ID %s)" % (rel, symbol, build_id))
+                    unmatched.append((rel, "no %s with build ID %s" % (symbol, build_id)))
 
             elif head in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+                native += 1
                 ids = macho_uuids(path)
                 if ids is None:
+                    unmatched.append((rel, "a Mach-O file with no LC_UUID"))
                     continue
-                native += 1
                 symbol = name + ".dwarf"
                 match = first_match(candidates.get(symbol.lower(), []), ids, macho_uuids)
                 if match:
                     copy(rel_dir, match, symbol)
                 else:
-                    missing.append("%s (%s, UUID %s)" % (rel, symbol, ", ".join(ids)))
+                    unmatched.append((rel, "no %s with UUID %s" % (symbol, ", ".join(ids))))
 
     total = sum(copied.values())
     print("Symbols for %d native binaries and %d managed assemblies: %d files, %.1f MB, in %s"
           % (native, managed, len(copied), total / 1048576.0, output))
-    for rel in without:
-        print("  no symbol identity in the binary (nothing to match): %s" % rel)
-    failed = []
-    for rel in managed_missing:
-        if os.path.basename(rel).lower() in required:
-            failed.append("%s (its portable PDB)" % rel)
-        else:
-            print("  warning: no matching portable PDB for %s" % rel)
 
-    for entry in missing:
-        name = entry.split(" (", 1)[0]
-        if os.path.basename(name).lower() in prebuilt:
-            print("  prebuilt, no symbols from this build: %s" % entry)
+    # Only the binaries named as prebuilt may go without; every other one the build made must match
+    failed = []
+    for rel, why in unmatched:
+        if os.path.basename(rel).lower() in prebuilt:
+            print("  prebuilt, no symbols from this build: %s (%s)" % (rel, why))
         else:
-            failed.append(entry)
+            failed.append((rel, why))
     if failed:
-        for entry in failed:
-            print("error: no matching symbol file for %s" % entry, file=sys.stderr)
+        for rel, why in failed:
+            print("error: no matching symbol file for %s: %s" % (rel, why), file=sys.stderr)
         return 1
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
