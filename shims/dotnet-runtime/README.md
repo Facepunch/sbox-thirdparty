@@ -72,7 +72,8 @@ as Microsoft's cross-build images have it, it builds with `--cross` against that
 ## Releases
 
 `.github/workflows/dotnet-runtime.yml` builds each platform, checks the layout and runs `smoke/`
-on it (a small app that allocates, collects and checks it got the layout's runtime) before it
+on it (a small app that allocates and collects, and fails unless it got the layout's runtime, the
+collector is Satori, CoreLib carries the tree's commit and the VM has `MarkSandboxed`) before it
 publishes anything:
 
 ```sh
@@ -81,10 +82,12 @@ gh workflow run dotnet-runtime.yml -f platform=linuxsteamrt64 -f publish=false
 ```
 
 The version is the tag and the series, `v11.0.1-p<patches>-<hash>`. The hash is the first 8 hex
-digits of the SHA-256 of `git ls-files -s -- 'shims/dotnet-runtime/*.patch'`, run from the repo
-root. A changed series is a new release, `dotnet-runtime-<version>`. Re-running a series replaces
-that release's assets, so bump `Rebuild` in sbox's `RemoteDeps`. Each asset,
-`dotnet-runtime-<version>-<platform>.zip` (win64) or `.tar.gz`, holds the layout as `dotnet/`.
+digits of the SHA-256 of `git ls-files -s -- ':(glob)shims/dotnet-runtime/*.patch'`, run from the
+repo root: the `.patch` files directly in this folder, in name order, which is also what the build
+scripts apply (a `.patch` below it fails the run). A changed series is a new release,
+`dotnet-runtime-<version>`. Re-running a series replaces that release's assets, so bump `Rebuild`
+in sbox's `RemoteDeps`. Each asset, `dotnet-runtime-<version>-<platform>.zip` (win64) or `.tar.gz`,
+holds the layout as `dotnet/`.
 
 More assets come from the same build job:
 
@@ -94,8 +97,17 @@ More assets come from the same build job:
   `PublishReadyToRun` at it through `PackageDirectory` on `@(ResolvedCrossgen2Pack)`.
 - `dotnet-runtime-<version>-<platform>-symbols.zip|tar.gz` holds `dotnet/` with the symbol file of
   every binary in the layout at its path (PDB, `.dbg` or `.dwarf`, and each managed assembly's
-  portable PDB). `runtime-symbols.py` matches each to its binary by identity, and the build fails
-  when a native binary has none.
+  portable PDB), and the layout's `sbox-runtime.txt`. `runtime-symbols.py` matches each to its binary
+  by identity, and the build fails when any binary but a listed prebuilt one has no match.
+- `release.json` says which run, attempt and commit each platform's assets are from, with their sizes
+  and SHA-256.
+
+Before it touches the release, the publish job checks that each platform the run built has every
+archive it promises, all from one build job (the run stamp in their `sbox-runtime.txt`). A new
+version is made as a draft, filled and then published, its tag on the commit the run built. A
+re-run replaces each asset of a published version through a temporary name, symbols and crossgen2
+before the runtime archives and `release.json` last, so a version briefly mixes two runs' assets
+while that happens; `release.json` says what it holds once it's done.
 
 The workflow also runs the series' JIT regression tests (`jittests/`, compiled from the patched
 tree) on each layout with tiering off and at default tiering, and on win64 precompiled by its crossgen2.
@@ -106,13 +118,15 @@ Steam Runtime 4 SDK and on Ubuntu 20.04. macOS builds on `macos-15`, as dotnet/r
 
 ## Using it
 
-sbox's launchers (`sbox.exe`, `sbox-dev.exe` and the others in `game/`) use `game/bin/dotnet`
-when it's there, and the installed .NET when it isn't. Engine startup logs which one it got,
-under `[Runtime]`. A managed rebuild leaves `game/bin/dotnet` alone.
+sbox pins a release of this build in `RemoteDeps`, and every engine build restores it to
+`game/bin/dotnet`, which its launchers, tools and test hosts run on (the test runner starts them
+with that runtime's `dotnet` explicitly). The engine's `docs/handbook/build-ops/third-party.md`
+(.NET runtime) describes that side, including how to try a locally built layout in place of the
+release.
 
-Tests run on the runtime of the `dotnet` that runs them. `New-DotnetRoot.ps1` copies an SDK
-install and swaps this build in for its runtime and host; put that root first on `PATH` and in
-`DOTNET_ROOT` to run sbox's tests on it.
+`New-DotnetRoot.ps1` copies an SDK install and swaps a layout in for its runtime and host, for
+running other tools or apps on a layout outside sbox: put that root first on `PATH` and in
+`DOTNET_ROOT`.
 
 ```powershell
 .\New-DotnetRoot.ps1 -SdkRoot C:\tools\dotnet -Layout C:\src\sbox\game\bin\dotnet -OutputDir C:\rt\dotnet-local
