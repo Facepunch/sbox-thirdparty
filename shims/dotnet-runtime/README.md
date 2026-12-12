@@ -98,6 +98,9 @@ Two more assets per platform come from the same build job:
   portable PDB). `runtime-symbols.py` matches each to its binary by identity, and the build fails
   when a native binary has none.
 
+The workflow also runs the series' JIT regression tests (`jittests/`, compiled from the patched
+tree) on each layout with tiering off, at default tiering, and precompiled by its crossgen2.
+
 Linux builds in Microsoft's cross-build image against its Ubuntu 18.04 rootfs, as official .NET
 does, so it needs glibc 2.27 or newer. The workflow checks that and also runs the layout in the
 Steam Runtime 4 SDK and on Ubuntu 20.04. macOS builds on `macos-15`, as dotnet/runtime's CI does.

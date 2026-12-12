@@ -21,7 +21,9 @@ name: Build dotnet-runtime
 # Linux builds the way official .NET does: in Microsoft's cross-build image, against its Ubuntu 18.04
 # rootfs, so the runtime needs glibc 2.27 and nothing newer. macOS builds on the image dotnet/runtime's
 # own CI uses. Every layout is checked and runs a small app (shims/dotnet-runtime/smoke) before it can
-# be published; Linux's also in the Steam Runtime 4 SDK sbox builds in and on Ubuntu 20.04.
+# be published; Linux's also in the Steam Runtime 4 SDK sbox builds in and on Ubuntu 20.04. Each
+# platform also runs the series' JIT regression tests (shims/dotnet-runtime/jittests, compiled from the
+# patched tree) with tiering off and at default tiering, and again precompiled by its crossgen2.
 #
 # Expect 2-4 hours per platform. `platform` builds one platform, and `publish` off builds without
 # releasing. A failed build uploads its logs (binlog, CMake configure logs) as <platform>-logs.
@@ -365,20 +367,13 @@ jobs:
             echo "$f: $(otool -l "$f" | awk '/LC_BUILD_VERSION/ { found = 1 } found && /minos/ { print "macOS " $2; exit }')"
           done
 
-      # Runs shims/dotnet-runtime/smoke on the layout's dotnet: it checks the runtime is the layout's,
-      # allocates from every core, collects with large objects alive and uses a few libraries, without
-      # crypto, ICU or network, which a bare container lacks. It's built with the SDK the runtime build
-      # used, on that SDK's own runtime, so no SDK code runs on the runtime under test. Linux runs it in
-      # the Steam Runtime 4 SDK sbox builds in and on Ubuntu 20.04 (glibc 2.31) too. Every run goes
-      # ahead before the step fails, and each failure names the first error line its output has.
-      - name: Run it
+      # The SDK to build the checks below with: the one the runtime build used, on that SDK's own runtime,
+      # so no SDK code runs on the runtime under test. Arcade installs it into the tree's .dotnet unless a
+      # dotnet it finds already has the version global.json asks for, as the Windows and macOS images' do.
+      # The first root with an sdk/11.* folder wins.
+      - name: Find the SDK for the checks
         shell: bash
         run: |
-          exe=; [ "$RUNNER_OS" = Windows ] && exe=.exe
-
-          # The SDK to build it with: the one the runtime build used. Arcade installs it into the tree's
-          # .dotnet unless a dotnet it finds already has the version global.json asks for, as the Windows
-          # and macOS images' do. The first root with an sdk/11.* folder wins.
           posix() { if command -v cygpath > /dev/null; then cygpath -u "$1"; else printf '%s\n' "$1"; fi; }
           roots=("$RT_ROOT/runtime/.dotnet")
           if [ -n "${DOTNET_ROOT:-}" ]; then roots+=("$(posix "$DOTNET_ROOT")"); fi
@@ -393,10 +388,22 @@ jobs:
             if ls -d "$root"/sdk/11.* > /dev/null 2>&1; then sdk_root=$root; break; fi
           done
           if [ -z "$sdk_root" ]; then
-            echo "::error::No .NET 11 SDK to build the smoke test with. Looked for sdk/11.* in: $(printf '%s; ' "${roots[@]}")"
+            echo "::error::No .NET 11 SDK to build the checks with. Looked for sdk/11.* in: $(printf '%s; ' "${roots[@]}")"
             exit 1
           fi
-          echo "Building the smoke test with the SDK in $sdk_root ($(ls -d "$sdk_root"/sdk/11.* | tr '\n' ' '))"
+          echo "Building the checks with the SDK in $sdk_root ($(ls -d "$sdk_root"/sdk/11.* | tr '\n' ' '))"
+          echo "CHECK_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+
+      # Runs shims/dotnet-runtime/smoke on the layout's dotnet: it checks the runtime is the layout's,
+      # allocates from every core, collects with large objects alive and uses a few libraries, without
+      # crypto, ICU or network, which a bare container lacks. Linux runs it in the Steam Runtime 4 SDK
+      # sbox builds in and on Ubuntu 20.04 (glibc 2.31) too. Every run goes ahead before the step fails,
+      # and each failure names the first error line its output has.
+      - name: Run it
+        shell: bash
+        run: |
+          exe=; [ "$RUNNER_OS" = Windows ] && exe=.exe
+          sdk_root=$CHECK_SDK_ROOT
 
           work="$RT_ROOT/smoke"
           rm -rf "$work"
@@ -443,6 +450,78 @@ jobs:
                 sh -c 'grep PRETTY_NAME /etc/os-release; ldd --version | head -n 1; exec "$0" "$@"' "$layout/dotnet" "$app" "$layout"
             done
           fi
+          exit $failed
+
+      # The series' own JIT regression tests (src/tests/JIT/Regression/JitBlue/Racy* and JaggedLoopClone*),
+      # compiled from the patched tree into shims/dotnet-runtime/jittests and run one per process on the
+      # layout's dotnet: with tiering off, at default tiering, and precompiled by the crossgen2 laid out
+      # beside the runtime (with tiering off, so its code is what runs). Each returns 100 on a pass and
+      # takes about 2 seconds. Runs even when the smoke test failed; every test runs before the step fails.
+      - name: JIT regression tests
+        if: ${{ !cancelled() && env.CHECK_SDK_ROOT != '' }}
+        shell: bash
+        run: |
+          exe=; [ "$RUNNER_OS" = Windows ] && exe=.exe
+          case "${{ matrix.platform }}" in
+            win64) targetos=windows; targetarch=x64 ;;
+            linuxsteamrt64) targetos=linux; targetarch=x64 ;;
+            osxarm64) targetos=osx; targetarch=arm64 ;;
+          esac
+
+          work="$RT_ROOT/jittests"
+          rm -rf "$work"
+          mkdir -p "$work"
+          cp -R shims/dotnet-runtime/jittests "$work/src"
+          if ! (cd "$work" && DOTNET_CLI_HOME="$work/home" NUGET_PACKAGES="$work/nuget" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 \
+            "$CHECK_SDK_ROOT/dotnet$exe" build src/JitTests.csproj -c Release -o app -nologo "-p:RuntimeRepo=$RT_ROOT/runtime"); then
+            echo "::error::Building the JIT regression tests from $RT_ROOT/runtime/src/tests failed"
+            exit 1
+          fi
+
+          layout=$(cd out/dotnet && { pwd -W 2> /dev/null || pwd; })
+          framework=$(ls -d "$layout"/shared/Microsoft.NETCore.App/*)
+          tests=$(env -u DOTNET_ROOT "$layout/dotnet$exe" "$work/app/JitTests.dll" | tr -d '\r')
+          [ -n "$tests" ] || { echo "::error::The JIT regression test app lists no tests"; exit 1; }
+          echo "Tests: $(echo $tests)"
+
+          # The same app with its code precompiled by this build's crossgen2, against the layout's framework
+          r2r=
+          if [ -x "out/crossgen2/tools/crossgen2$exe" ]; then
+            cp -R "$work/app" "$work/app-r2r"
+            if out/crossgen2/tools/crossgen2$exe "$work/app/JitTests.dll" -o "$work/app-r2r/JitTests.dll" \
+              -r "$framework/*.dll" --targetos:$targetos --targetarch:$targetarch -O; then
+              r2r="$work/app-r2r/JitTests.dll"
+            else
+              echo "::error::crossgen2 failed to precompile the JIT regression tests"
+            fi
+          else
+            echo "No crossgen2 laid out for ${{ matrix.platform }}; the precompiled run is skipped"
+          fi
+
+          failed=0
+          check() {
+            local label=$1 rc
+            shift
+            set +e
+            "$@" > "$work/output.txt" 2>&1
+            rc=$?
+            set -e
+            if [ "$rc" -eq 100 ]; then
+              echo "$label: pass"
+            else
+              echo "::group::$label output"; cat "$work/output.txt"; echo "::endgroup::"
+              echo "::error::$label: exit code $rc, not 100: $(grep -m 1 -iE 'fail|error|exception|wrong|mismatch' "$work/output.txt" || tail -n 1 "$work/output.txt")"
+              failed=1
+            fi
+          }
+          for test in $tests; do
+            check "$test, tiering off" env -u DOTNET_ROOT DOTNET_TieredCompilation=0 "$layout/dotnet$exe" "$work/app/JitTests.dll" "$test"
+            check "$test, default tiering" env -u DOTNET_ROOT "$layout/dotnet$exe" "$work/app/JitTests.dll" "$test"
+            if [ -n "$r2r" ]; then
+              check "$test, precompiled by crossgen2" env -u DOTNET_ROOT DOTNET_TieredCompilation=0 "$layout/dotnet$exe" "$r2r" "$test"
+            fi
+          done
+          if [ -z "$r2r" ] && [ "${{ matrix.platform }}" = win64 ]; then failed=1; fi
           exit $failed
 
       - name: Upload the build logs

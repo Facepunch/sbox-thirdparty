@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    The patch series' own JIT regression tests, compiled from the patched tree's src/tests (RuntimeRepo):
+    every JitBlue/Racy* test and the two JaggedLoopClone* ones, into one app. Host.cs runs one test per process.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Optimize>true</Optimize>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CS0162;CS0168;CS0169;CS0219;CS0414;CS0649;CS8321</NoWarn>
+    <!-- The runtime under test is the layout, not this SDK's; nothing here is published -->
+    <UseAppHost>false</UseAppHost>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(RuntimeRepo)/src/tests/JIT/Regression/JitBlue/Racy*/*.cs" />
+    <Compile Include="$(RuntimeRepo)/src/tests/JIT/Regression/JitBlue/JaggedLoopClone*/*.cs" />
+  </ItemGroup>
+  <Target Name="RequireTests" BeforeTargets="CoreCompile">
+    <Error Condition="'$(RuntimeRepo)' == ''" Text="Pass -p:RuntimeRepo=&lt;the patched dotnet/runtime tree&gt;" />
+    <Error Condition="'@(Compile->WithMetadataValue('Filename', 'RacyArrayLengthCse'))' == ''" Text="No JIT regression tests under $(RuntimeRepo)/src/tests/JIT/Regression/JitBlue" />
+  </Target>
+</Project>
