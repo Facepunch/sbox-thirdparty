@@ -24,7 +24,7 @@ Versions below are each workflow's default; what sbox actually consumes is pinne
 | [ispc_texcomp](https://github.com/GameTechDev/ISPCTextureCompressor) | master | BC6H/ASTC/BC1/BC3 compression |
 | [bc7enc](https://github.com/richgel999/bc7enc_rdo) | b9438627 | BC7E compression |
 | [glslang](https://github.com/KhronosGroup/glslang) | 14.3.0 | SPVRemapper, plus the SPIRV-Tools it builds as a subproject |
-| [slang](https://github.com/shader-slang/slang) | v2026.14 | Slang shader compiler |
+| [slang](https://github.com/shader-slang/slang) | v2026.24.1 | Slang shader compiler |
 | [dxc](https://github.com/microsoft/DirectXShaderCompiler) | v1.9.2607 | HLSL preprocessing |
 | [openexr](https://github.com/AcademySoftwareFoundation/openexr) | v2.5.8 | EXR images for lightmaps, IlmBase for alembic |
 | [alembic](https://github.com/alembic/alembic) | 1.7.16 | Alembic cache import |

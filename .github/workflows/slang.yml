@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       lib_version:
-        description: 'slang tag (e.g. v2026.14)'
+        description: 'slang tag (e.g. v2026.24.1)'
         required: true
-        default: 'v2026.14'
+        default: 'v2026.24.1'
   push:
     tags: ['slang-*']
 
@@ -83,6 +83,10 @@ jobs:
 
       - name: Clone slang ${{ needs.setup.outputs.lib_version }}
         run: git clone --depth 1 --recurse-submodules --shallow-submodules --branch ${{ needs.setup.outputs.lib_version }} https://github.com/shader-slang/slang src
+
+      - name: Load autodiff builtins and IR bodies on demand
+        if: needs.setup.outputs.lib_version == 'v2026.24.1'
+        run: git -C src apply ../shims/slang/lazy-builtins.patch
 
       - name: Build (Unix)
         if: runner.os != 'Windows'
