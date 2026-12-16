@@ -59,6 +59,9 @@ jobs:
 
       - uses: ./.github/actions/setup-msvc
         if: runner.os == 'Windows'
+        with:
+          # Slang links the CRT statically. Use sbox's VS 2026 fallback on windows-latest.
+          toolset: '14.52.37025'
 
       # X11 headers are needed even with gfx off: slang-rhi's vendored vulkan.h pulls in
       # X11/Xlib.h on Linux. SLANG_ENABLE_SLANG_RHI=OFF below should skip it, but keep the
