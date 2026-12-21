@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <lorenz.junglas@facepunchstudios.com>
+Date: Mon, 21 Dec 2026 22:10:00 +0000
+Subject: sbox: Clear Int32FrozenSet's rented array before the set copies into
+ it
+
+ToFrozenSet over a HashSet<int> with the default comparer and more than ten
+items builds an Int32FrozenSet. Its constructor reads the set's Count, rents
+an array of that size from ArrayPool<int>.Shared, lets HashSet<int>.CopyTo
+fill it and then hashes all Count elements. CopyTo writes one element per
+live entry, and a set another thread is changing, or one that two racing
+Removes left with a Count above its live entries, has fewer. The tail kept
+the previous renter's data, or uninitialized heap from a fresh pool array,
+and became items of the frozen set.
+
+Clear the first Count elements before CopyTo. A set that under-fills now
+gives zeros where the stale data was. The other frozen collections copy
+their source into a new array, so this was the only one.
+---
+ .../src/System/Collections/Frozen/Int32/Int32FrozenSet.cs     | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/libraries/System.Collections.Immutable/src/System/Collections/Frozen/Int32/Int32FrozenSet.cs b/src/libraries/System.Collections.Immutable/src/System/Collections/Frozen/Int32/Int32FrozenSet.cs
+index 1f51b9470b0..0954db53956 100644
+--- a/src/libraries/System.Collections.Immutable/src/System/Collections/Frozen/Int32/Int32FrozenSet.cs
++++ b/src/libraries/System.Collections.Immutable/src/System/Collections/Frozen/Int32/Int32FrozenSet.cs
+@@ -23,6 +23,10 @@ internal Int32FrozenSet(HashSet<int> source) : base(EqualityComparer<int>.Defaul
+ 
+             int count = source.Count;
+             int[] entries = ArrayPool<int>.Shared.Rent(count);
++
++            // CopyTo writes one element per live entry, which a set raced or corrupted by another thread can
++            // have fewer of than Count said. Clear first so the tail never carries a previous renter's data.
++            entries.AsSpan(0, count).Clear();
+             source.CopyTo(entries);
+ 
+             _hashTable = FrozenHashTable.Create(new Span<int>(entries, 0, count), hashCodesAreUnique: true);
