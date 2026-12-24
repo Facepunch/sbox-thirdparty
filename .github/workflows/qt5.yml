@@ -194,10 +194,11 @@ jobs:
 
       # Mirrors valve/fp_config.bat, which is Windows only - same module skips and the
       # same -no-opengl/-no-openssl/-release choices, driven through the Unix configure.
-      # -no-icu is added on top: configure would otherwise auto-detect whatever ICU the build
-      # image happens to carry and leave libQt5Core needing that libicu*.so at run time, which
-      # is a version gamble on any machine the result lands on. -no-icu makes Qt use its
-      # built-in Unicode tables instead, so the shipped libraries are self-contained.
+      # -no-icu and the -qt-* flags stop configure from auto-detecting whatever ICU, PCRE2,
+      # HarfBuzz, double-conversion, zlib, libpng or libjpeg the build image happens to carry
+      # (including Homebrew on macOS and Debian vs Ubuntu libjpeg SONAMEs), so the shipped
+      # libraries are self-contained and libQt5Gui does not pull in system libharfbuzz directly
+      # (bundled qtharfbuzz builds static with hidden symbols).
       - name: Configure
         working-directory: qt/valve
         run: |
@@ -206,7 +207,24 @@ jobs:
           chmod +x configure qtbase/configure 2>/dev/null || true
           find . -maxdepth 4 -name configure -type f -exec chmod +x {} + 2>/dev/null || true
           find . -maxdepth 4 -path '*config.tests*' -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
-          ./configure             -prefix "$PWD/build_linux64"             -opensource -confirm-license             -release -force-debug-info             -nomake examples -nomake tests -nomake tools             -no-opengl -no-openssl -no-icu             $([ "$RUNNER_OS" = macOS ] && echo -no-framework)             -skip 3d -skip activeqt -skip androidextras -skip charts             -skip connectivity -skip datavis3d -skip declarative -skip doc             -skip gamepad -skip graphicaleffects -skip location -skip lottie             -skip macextras -skip multimedia -skip networkauth -skip purchasing             -skip quick3d -skip quickcontrols -skip quickcontrols2             -skip quicktimeline -skip remoteobjects -skip script -skip scxml             -skip sensors -skip serialbus -skip serialport -skip speech             -skip svg -skip translations -skip virtualkeyboard -skip wayland             -skip webchannel -skip webengine -skip webglplugin -skip websockets             -skip webview -skip x11extras -skip xmlpatterns
+          ./configure \
+            -prefix "$PWD/build_linux64" \
+            -opensource -confirm-license \
+            -release -force-debug-info \
+            -nomake examples -nomake tests -nomake tools \
+            -no-opengl -no-openssl -no-icu \
+            -qt-pcre -qt-harfbuzz -qt-doubleconversion -qt-zlib -qt-libpng -qt-libjpeg \
+            $([ "$RUNNER_OS" = macOS ] && echo -no-framework) \
+            -skip 3d -skip activeqt -skip androidextras -skip charts \
+            -skip connectivity -skip datavis3d -skip declarative -skip doc \
+            -skip gamepad -skip graphicaleffects -skip location -skip lottie \
+            -skip macextras -skip multimedia -skip networkauth -skip purchasing \
+            -skip quick3d -skip quickcontrols -skip quickcontrols2 \
+            -skip quicktimeline -skip remoteobjects -skip script -skip scxml \
+            -skip sensors -skip serialbus -skip serialport -skip speech \
+            -skip svg -skip translations -skip virtualkeyboard -skip wayland \
+            -skip webchannel -skip webengine -skip webglplugin -skip websockets \
+            -skip webview -skip x11extras -skip xmlpatterns
 
       - name: Build
         working-directory: qt/valve
@@ -282,6 +300,41 @@ jobs:
           for m in Concurrent Core DBus Gui Widgets $([ "$RUNNER_OS" = macOS ] && echo PrintSupport || echo XcbQpa); do
             ls "$out/runtime" | grep -q "libQt5$m\." || { echo "runtime libQt5$m missing"; exit 1; }
           done
+
+          # Guard against configure silently picking up host libraries that should stay bundled
+          # (or Homebrew paths on macOS). Check direct NEEDED entries via readelf -d on Linux
+          # rather than ldd, since system libfontconfig/libfreetype transitively pull libharfbuzz.
+          if [ "$RUNNER_OS" = Linux ]; then
+            bad_deps=""
+            for bin in "$out"/runtime/libQt5*.so* "$out"/runtime/qt5_plugins/*/*.so; do
+              [ -L "$bin" ] && continue
+              needed=$(readelf -d "$bin" | awk '/\(NEEDED\)/ { gsub(/[\[\]]/, "", $NF); print $NF }')
+              deps=$(printf '%s\n' "$needed" | grep -E '^(libpcre2|libharfbuzz|libdouble-conversion|libicu(i18n|uc|data)|libpng|libjpeg|libz\.)' || true)
+              if [ -n "$deps" ]; then
+                bad_deps+="$(basename "$bin"): $(printf '%s\n' "$deps" | tr '\n' ' ')"$'\n'
+              fi
+            done
+            if [ -n "$bad_deps" ]; then
+              echo "Unexpected dynamic dependencies in staged Qt runtime:"
+              printf '%s' "$bad_deps"
+              exit 1
+            fi
+          elif [ "$RUNNER_OS" = macOS ]; then
+            bad_deps=""
+            for bin in "$out"/runtime/libQt5*.dylib "$out"/runtime/qt5_plugins/*/*.dylib; do
+              [ -L "$bin" ] && continue
+              needed=$(otool -L "$bin" | tail -n +2 | awk '{ print $1 }')
+              deps=$(printf '%s\n' "$needed" | grep -E '(/opt/homebrew/|/usr/local/|libpcre2|libharfbuzz|libdouble-conversion|libicu(i18n|uc|data)|libpng|libjpeg)' || true)
+              if [ -n "$deps" ]; then
+                bad_deps+="$(basename "$bin"): $(printf '%s\n' "$deps" | tr '\n' ' ')"$'\n'
+              fi
+            done
+            if [ -n "$bad_deps" ]; then
+              echo "Unexpected dynamic dependencies in staged Qt runtime:"
+              printf '%s' "$bad_deps"
+              exit 1
+            fi
+          fi
 
       - name: Package
         run: tar czf "qt5-${{ needs.setup.outputs.lib_version }}-${{ matrix.platform }}.tar.gz" -C dist .
