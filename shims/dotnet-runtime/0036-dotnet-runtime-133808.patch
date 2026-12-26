@@ -1,0 +1,169 @@
+From 8e4f2a927f4ff15de201a45151aad689fa3942f5 Mon Sep 17 00:00:00 2001
+From: Copilot <198982749+Copilot@users.noreply.github.com>
+Date: Wed, 16 Sep 2026 14:50:58 +0000
+Subject: [PATCH] JIT: Invalidate zero-trip guards across iterator or limit redefinitions
+
+Backport dotnet/runtime#133808 (8e4f2a927f4ff15de201a45151aad689fa3942f5).
+---
+diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
+--- a/src/coreclr/jit/compiler.h
++++ b/src/coreclr/jit/compiler.h
+@@ -2019,6 +2019,9 @@ struct NaturalLoopIterInfo
+     // The local that is the induction variable.
+     unsigned IterVar = BAD_VAR_NUM;
+ 
++    // The local that the limit depends on, or BAD_VAR_NUM for a constant limit.
++    unsigned LimitVar = BAD_VAR_NUM;
++
+ #ifdef DEBUG
+     // Tree that initializes induction variable outside the loop.
+     // Only valid if HasConstInit is true.
+diff --git a/src/coreclr/jit/flowgraph.cpp b/src/coreclr/jit/flowgraph.cpp
+--- a/src/coreclr/jit/flowgraph.cpp
++++ b/src/coreclr/jit/flowgraph.cpp
+@@ -5808,6 +5808,7 @@ bool FlowGraphNaturalLoop::MatchLimit(unsigned iterVar, GenTree* test, NaturalLo
+     info->HasArrayLengthLimit    = false;
+     info->HasInvariantLocalLimit = false;
+     info->LimitOffset            = 0;
++    info->LimitVar               = BAD_VAR_NUM;
+ 
+     Compiler* comp = m_dfsTree->GetCompiler();
+ 
+@@ -5920,6 +5921,7 @@ bool FlowGraphNaturalLoop::MatchLimit(unsigned iterVar, GenTree* test, NaturalLo
+         }
+ 
+         info->HasInvariantLocalLimit = true;
++        info->LimitVar               = limitOp->AsLclVarCommon()->GetLclNum();
+     }
+     else if (limitOp->OperIs(GT_ARR_LENGTH))
+     {
+@@ -5948,6 +5950,7 @@ bool FlowGraphNaturalLoop::MatchLimit(unsigned iterVar, GenTree* test, NaturalLo
+         }
+ 
+         info->HasArrayLengthLimit = true;
++        info->LimitVar            = array->AsLclVarCommon()->GetLclNum();
+     }
+     else
+     {
+@@ -6123,11 +6126,24 @@ bool FlowGraphNaturalLoop::CheckLoopConditionBaseCase(BasicBlock* preheader, Nat
+ bool FlowGraphNaturalLoop::HasZeroTripTest(BasicBlock* preheader, NaturalLoopIterInfo* info)
+ {
+     assert(!preheader->KindIs(BBJ_COND));
++    Compiler*   comp     = GetDfsTree()->GetCompiler();
+     BasicBlock* curBlock = preheader;
+     while (true)
+     {
++        for (Statement* stmt : curBlock->Statements())
++        {
++            GenTree* tree = stmt->GetRootNode();
++            if (comp->gtTreeHasLocalStore(tree, info->IterVar) ||
++                ((info->LimitVar != BAD_VAR_NUM) && comp->gtTreeHasLocalStore(tree, info->LimitVar)))
++            {
++                JITDUMP("  Iterator or limit modified by [%06u] in " FMT_BB "\n", Compiler::dspTreeID(tree),
++                        curBlock->bbNum);
++                return false;
++            }
++        }
++
+         BasicBlock* prevBlock = curBlock;
+-        curBlock              = curBlock->GetUniquePred(GetDfsTree()->GetCompiler());
++        curBlock              = curBlock->GetUniquePred(comp);
+ 
+         if (curBlock == nullptr)
+         {
+diff --git a/src/tests/JIT/Regression_ro_2/Runtime_133762.cs b/src/tests/JIT/Regression_ro_2/Runtime_133762.cs
+new file mode 100644
+--- /dev/null
++++ b/src/tests/JIT/Regression_ro_2/Runtime_133762.cs
+@@ -0,0 +1,91 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System;
++using System.Runtime.CompilerServices;
++using Xunit;
++
++public class Runtime_133762
++{
++    [Theory]
++    [InlineData(10)]
++    [InlineData(20)]
++    public static void TestLocalLimit(int i)
++    {
++        int[] a = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
++        Assert.Throws<IndexOutOfRangeException>(() => LocalLimit(a, i, 30));
++        Assert.Equal(55, LocalLimit(a, 0, 30));
++        Assert.Equal(0, LocalLimit(a, 30, 30));
++    }
++
++    [Theory]
++    [InlineData(10)]
++    [InlineData(20)]
++    public static void TestArrayLengthLimit(int i)
++    {
++        int[] a = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
++        int[] original = new int[30];
++        Assert.Throws<IndexOutOfRangeException>(() => ArrayLengthLimit(original, a, i));
++        Assert.Equal(55, ArrayLengthLimit(original, a, 0));
++        Assert.Equal(0, ArrayLengthLimit(original, a, 30));
++    }
++
++    [Theory]
++    [InlineData(10)]
++    [InlineData(20)]
++    public static void TestIterator(int i)
++    {
++        int[] a = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
++        Assert.Throws<IndexOutOfRangeException>(() => Iterator(a, 0, i));
++        Assert.Equal(55, Iterator(a, 0, 0));
++        Assert.Equal(0, Iterator(a, 10, 0));
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
++    private static int LocalLimit(int[] a, int i, int n)
++    {
++        int sum = 0;
++        if (i < n)
++        {
++            n = a.Length;
++            do
++            {
++                sum += a[i];
++                i++;
++            } while (i < n);
++        }
++        return sum;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
++    private static int ArrayLengthLimit(int[] a, int[] replacement, int i)
++    {
++        int sum = 0;
++        if (i < a.Length)
++        {
++            a = replacement;
++            do
++            {
++                sum += a[i];
++                i++;
++            } while (i < a.Length);
++        }
++        return sum;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
++    private static int Iterator(int[] a, int i, int replacement)
++    {
++        int sum = 0;
++        if (i < 10)
++        {
++            i = replacement;
++            do
++            {
++                sum += a[i];
++                i++;
++            } while (i < 10);
++        }
++        return sum;
++    }
++}

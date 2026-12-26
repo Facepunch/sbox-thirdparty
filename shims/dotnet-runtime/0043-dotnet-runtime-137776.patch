@@ -1,0 +1,74 @@
+From 2cfadf0761d55c994d04fb36747b687a45f8fbae Mon Sep 17 00:00:00 2001
+From: Andy Ayers <andya@microsoft.com>
+Date: Wed, 18 Nov 2026 15:42:51 +0000
+Subject: [PATCH] JIT: fix loop cloning condition merging
+
+Backport dotnet/runtime#137776 (2cfadf0761d55c994d04fb36747b687a45f8fbae).
+---
+diff --git a/src/coreclr/jit/loopcloning.cpp b/src/coreclr/jit/loopcloning.cpp
+--- a/src/coreclr/jit/loopcloning.cpp
++++ b/src/coreclr/jit/loopcloning.cpp
+@@ -331,7 +331,7 @@ bool LC_Condition::Evaluates(bool* pResult)
+ //
+ // Operation:
+ //      Check if both conditions are equal. If so, return just 1 of them.
+-//      Reverse their operators and check if their reversed operands match. If so, return either of them.
++//      Swap the operands and relational operator to check for equivalent conditions.
+ //
+ // Notes:
+ //      This is not a full-fledged expression optimizer, it is supposed
+@@ -341,13 +341,18 @@ bool LC_Condition::Evaluates(bool* pResult)
+ //      would be: "beg >= 0, end <= a.len, inc > 0"
+ bool LC_Condition::Combines(const LC_Condition& cond, LC_Condition* newCond)
+ {
+-    if (oper == cond.oper && op1 == cond.op1 && op2 == cond.op2)
++    if (GenTree::StaticOperIs(oper, GT_LT, GT_LE, GT_GT, GT_GE) && (compareUnsigned != cond.compareUnsigned))
++    {
++        return false;
++    }
++
++    if ((oper == cond.oper) && (op1 == cond.op1) && (op2 == cond.op2))
+     {
+         *newCond = *this;
+         return true;
+     }
+-    else if ((oper == GT_LT || oper == GT_LE || oper == GT_GT || oper == GT_GE) &&
+-             GenTree::ReverseRelop(oper) == cond.oper && op1 == cond.op2 && op2 == cond.op1)
++    else if (GenTree::StaticOperIs(oper, GT_LT, GT_LE, GT_GT, GT_GE) && (GenTree::SwapRelop(oper) == cond.oper) &&
++             (op1 == cond.op2) && (op2 == cond.op1))
+     {
+         *newCond = *this;
+         return true;
+diff --git a/src/tests/JIT/Regression_ro_2/Runtime_137676.cs b/src/tests/JIT/Regression_ro_2/Runtime_137676.cs
+new file mode 100644
+--- /dev/null
++++ b/src/tests/JIT/Regression_ro_2/Runtime_137676.cs
+@@ -0,0 +1,28 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System;
++using System.Runtime.CompilerServices;
++using Xunit;
++
++public class Runtime_137676
++{
++    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
++    private static int Test(int[] a, uint n)
++    {
++        int sum = 0;
++        uint i = 0;
++        do
++        {
++            sum += a[i];
++            i++;
++        } while (i < n);
++        return sum;
++    }
++
++    [Fact]
++    public static void TestEntryPoint()
++    {
++        Assert.Throws<IndexOutOfRangeException>(() => Test(new int[4], 0x80000000u));
++    }
++}

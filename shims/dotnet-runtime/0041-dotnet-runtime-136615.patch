@@ -1,0 +1,118 @@
+From aa1a3d69f35bfffe6916e16e08015873fa9a35d4 Mon Sep 17 00:00:00 2001
+From: Egor Bogatov <egorbo@gmail.com>
+Date: Thu, 29 Oct 2026 23:23:51 +0000
+Subject: [PATCH] JIT: Remove more redundant Span.Slice range checks
+
+Backport dotnet/runtime#136615 (aa1a3d69f35bfffe6916e16e08015873fa9a35d4).
+Keep the 11.0 checked-bound lookup and backport only the length flag, its producers and the unsigned bounds-check consumer.
+---
+diff --git a/src/coreclr/jit/assertionprop.cpp b/src/coreclr/jit/assertionprop.cpp
+--- a/src/coreclr/jit/assertionprop.cpp
++++ b/src/coreclr/jit/assertionprop.cpp
+@@ -1917,14 +1917,23 @@ AssertionInfo Compiler::optCreateJTrueBoundsAssertion(GenTree* tree)
+     }
+ 
+     // Loop condition like "(uint)i < (uint)bnd" or equivalent
+-    // Assertion: "no throw" since this condition guarantees that i is both >= 0 and < bnd (on the appropriate edge)
++    // Assertion: "i u< bnd", i.e. "no throw" (i is in [0, bnd)) when bnd is never negative.
+     ValueNumStore::UnsignedCompareCheckedBoundInfo unsignedCompareBnd;
+     if (vnStore->IsVNUnsignedCompareCheckedBound(relopVN, &unsignedCompareBnd))
+     {
+         ValueNum idxVN = vnStore->VNNormalValue(unsignedCompareBnd.vnIdx);
+         ValueNum lenVN = vnStore->VNNormalValue(unsignedCompareBnd.vnBound);
+ 
+-        AssertionDsc   dsc   = AssertionDsc::CreateNoThrowArrBnd(this, idxVN, lenVN);
++        // A checked bound isn't necessarily never negative here, e.g. a Span's length may share its VN
++        // with a value that is validated later. Rely on it only if it's known to be never negative at
++        // this compare (the assertion is live only after it and the VN's value doesn't change).
++        auto isNeverNegativeLen = [this, lenVN](GenTree* op) {
++            return (optConservativeNormalVN(op) == lenVN) && op->IsNeverNegative(this);
++        };
++        bool isLenNeverNegative = vnStore->IsVNNeverNegative(lenVN) || isNeverNegativeLen(relop->gtGetOp1()) ||
++                                  isNeverNegativeLen(relop->gtGetOp2());
++
++        AssertionDsc   dsc   = AssertionDsc::CreateNoThrowArrBnd(this, idxVN, lenVN, isLenNeverNegative);
+         AssertionIndex index = optAddAssertion(dsc);
+         if (unsignedCompareBnd.cmpOper == VNF_GE_UN)
+         {
+@@ -2440,7 +2440,8 @@ void Compiler::optAssertionGen(GenTree* tree)
+                     // GT_BOUNDS_CHECK node provides the following contract:
+                     // * idxVN < lenVN
+                     // * lenVN is non-negative
+-                    assertionInfo = optAddAssertion(AssertionDsc::CreateNoThrowArrBnd(this, idxVN, lenVN));
++                    assertionInfo = optAddAssertion(
++                        AssertionDsc::CreateNoThrowArrBnd(this, idxVN, lenVN, /* isLenNeverNegative */ true));
+                 }
+             }
+             break;
+@@ -2511,7 +2512,8 @@ void Compiler::optAssertionGen(GenTree* tree)
+                             // Compose a VN_ARR_LENGTH VN for the array reference and use it
+                             // to create a bounds check assertion on the index.
+                             ValueNum lenVN = vnStore->VNForFunc(TYP_INT, VNF_ARR_LENGTH, arrRefVN);
+-                            assertionInfo  = optAddAssertion(AssertionDsc::CreateNoThrowArrBnd(this, idxVN, lenVN));
++                            assertionInfo  = optAddAssertion(
++                                AssertionDsc::CreateNoThrowArrBnd(this, idxVN, lenVN, /* isLenNeverNegative */ true));
+                             break;
+                         }
+                     }
+@@ -5660,16 +5677,15 @@ GenTree* Compiler::optAssertionProp_BndsChk(ASSERT_VALARG_TP assertions,
+     unsigned        index = 0;
+     while (iter.NextElem(&index))
+     {
+-        // If it is not a nothrow assertion, skip.
++        // Look for "prevIdx u< len" assertions. The bounds check only throws when "(uint)idx >= (uint)len",
++        // so we don't need to know whether "len" is never negative.
+         const AssertionDsc& curAssertion = optGetAssertion(GetAssertionIndex(index));
+-        if (!curAssertion.IsBoundsCheckNoThrow())
++        if (!curAssertion.GetOp1().KindIs(O1K_VN) || !curAssertion.KindIs(OAK_LT_UN) ||
++            !curAssertion.GetOp2().KindIs(O2K_VN_ADD_CNS) || (curAssertion.GetOp2().GetCns() != 0))
+         {
+             continue;
+         }
+ 
+-        assert(curAssertion.GetOp2().GetCns() == 0);
+-        assert(curAssertion.GetOp2().IsVNNeverNegative());
+-
+         // Do we have a previous range check involving the same 'vnLen' upper bound?
+         if (curAssertion.GetOp2().GetVN() == vnCurLen)
+         {
+diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
+--- a/src/coreclr/jit/compiler.h
++++ b/src/coreclr/jit/compiler.h
+@@ -9213,23 +9213,23 @@ class Compiler
+             return dsc;
+         }
+ 
+-        // Create a no-throw bounds check assertion: idxVN u< lenVN where lenVN is never negative
+-        // Effectively, this means "idxVN is in range [0, lenVN)".
+-        static AssertionDsc CreateNoThrowArrBnd(const Compiler* comp, ValueNum idxVN, ValueNum lenVN)
++        // Create a no-throw bounds check assertion: idxVN u< lenVN
++        // When lenVN is never negative, this means "idxVN is in range [0, lenVN)".
++        static AssertionDsc CreateNoThrowArrBnd(const Compiler* comp,
++                                                ValueNum        idxVN,
++                                                ValueNum        lenVN,
++                                                bool            isLenNeverNegative)
+         {
+             assert(idxVN != ValueNumStore::NoVN);
+             assert(lenVN != ValueNumStore::NoVN);
+ 
+-            AssertionDsc dsc    = CreateEmptyAssertion(comp);
+-            dsc.m_assertionKind = OAK_LT_UN;
+-            dsc.m_op1.m_kind    = O1K_VN;
+-            dsc.m_op1.m_vn      = idxVN;
+-            dsc.m_op2.m_kind    = O2K_VN_ADD_CNS;
+-            dsc.m_op2.m_vn      = lenVN;
+-
+-            // Normally, the VN of an O2K_VN_ADD_CNS assertion isn't proven non-negative, but
+-            // in this particular case we know it is (it's a length).
+-            dsc.m_op2.m_isVNNeverNegative = true;
++            AssertionDsc dsc              = CreateEmptyAssertion(comp);
++            dsc.m_assertionKind           = OAK_LT_UN;
++            dsc.m_op1.m_kind              = O1K_VN;
++            dsc.m_op1.m_vn                = idxVN;
++            dsc.m_op2.m_kind              = O2K_VN_ADD_CNS;
++            dsc.m_op2.m_vn                = lenVN;
++            dsc.m_op2.m_isVNNeverNegative = isLenNeverNegative;
+             dsc.m_op2.m_icon.m_iconVal    = 0;
+             return dsc;
+         }

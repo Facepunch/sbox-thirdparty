@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <4759511+lolleko@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 19:40:55 +0000
+Subject: [PATCH] sbox: Check the formatted length as unsigned
+
+---
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Number.Formatting.cs b/src/libraries/System.Private.CoreLib/src/System/Number.Formatting.cs
+--- a/src/libraries/System.Private.CoreLib/src/System/Number.Formatting.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Number.Formatting.cs
+@@ -1889,7 +1889,7 @@ namespace System
+             }
+ 
+             int bufferLength = Math.Max(digits, FormattingHelpers.CountDigits((uint)(-value))) + sNegative.Length;
+-            if (bufferLength > destination.Length)
++            if ((uint)bufferLength > (uint)destination.Length)
+             {
+                 charsWritten = 0;
+                 return false;
+@@ -2322,7 +2322,7 @@ namespace System
+             }
+ 
+             int bufferLength = Math.Max(digits, FormattingHelpers.CountDigits((ulong)(-value))) + sNegative.Length;
+-            if (bufferLength > destination.Length)
++            if ((uint)bufferLength > (uint)destination.Length)
+             {
+                 charsWritten = 0;
+                 return false;
+@@ -2752,7 +2752,7 @@ namespace System
+             UInt128 absValue = (UInt128)(-value);
+ 
+             int bufferLength = Math.Max(digits, FormattingHelpers.CountDigits(absValue)) + sNegative.Length;
+-            if (bufferLength > destination.Length)
++            if ((uint)bufferLength > (uint)destination.Length)
+             {
+                 charsWritten = 0;
+                 return false;

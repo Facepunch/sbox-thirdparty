@@ -1,0 +1,70 @@
+From d7e9c1624bd8e8d44a7bf1374016645a26047741 Mon Sep 17 00:00:00 2001
+From: Egor Bogatov <egorbo@gmail.com>
+Date: Wed, 18 Nov 2026 13:43:28 +0000
+Subject: [PATCH] JIT: Don't peel the constant off an overflow-checked loop limit
+
+Backport dotnet/runtime#137705 (d7e9c1624bd8e8d44a7bf1374016645a26047741).
+---
+diff --git a/src/coreclr/jit/flowgraph.cpp b/src/coreclr/jit/flowgraph.cpp
+--- a/src/coreclr/jit/flowgraph.cpp
++++ b/src/coreclr/jit/flowgraph.cpp
+@@ -5867,9 +5867,10 @@ bool FlowGraphNaturalLoop::MatchLimit(unsigned iterVar, GenTree* test, NaturalLo
+     // peeling the constant into LimitOffset and form-checking the base.
+     // Morph canonicalizes commutative ops so that any constant operand sits on
+     // op2, and folds `base ± 0`, so we only need to look for `base op2-cns`.
++    // An overflow-checked limit can throw instead of wrapping, so it is not peeled.
+     int      peeledOffset = 0;
+     GenTree* peeledBase   = nullptr;
+-    if (limitOp->OperIs(GT_ADD, GT_SUB) && limitOp->TypeIs(TYP_INT))
++    if (limitOp->OperIs(GT_ADD, GT_SUB) && limitOp->TypeIs(TYP_INT) && !limitOp->gtOverflow())
+     {
+         GenTree* lop1 = limitOp->gtGetOp1();
+         GenTree* lop2 = limitOp->gtGetOp2();
+diff --git a/src/tests/JIT/Regression_ro_2/Runtime_137677.cs b/src/tests/JIT/Regression_ro_2/Runtime_137677.cs
+new file mode 100644
+--- /dev/null
++++ b/src/tests/JIT/Regression_ro_2/Runtime_137677.cs
+@@ -0,0 +1,43 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System;
++using System.Runtime.CompilerServices;
++using Xunit;
++
++public class Runtime_137677
++{
++    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
++    private static int Test(int[] a, int limit)
++    {
++        int sum = 0;
++        int i = 0;
++        int retries = 0;
++        while (true)
++        {
++            sum += a[i];
++            try
++            {
++                i++;
++                if (i >= checked(limit + (int.MinValue + 5)))
++                {
++                    break;
++                }
++            }
++            catch (OverflowException)
++            {
++                if (++retries > 1000)
++                {
++                    return -1;
++                }
++            }
++        }
++        return sum;
++    }
++
++    [Fact]
++    public static void TestEntryPoint()
++    {
++        Assert.Throws<IndexOutOfRangeException>(() => Test(new int[8], int.MinValue + 3));
++    }
++}

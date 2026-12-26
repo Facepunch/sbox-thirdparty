@@ -1,0 +1,153 @@
+From ade30273bfbde4b57cd0a0a7375a6bcb11b22e9d Mon Sep 17 00:00:00 2001
+From: Andy Ayers <andya@microsoft.com>
+Date: Tue, 24 Nov 2026 15:43:43 +0000
+Subject: [PATCH] JIT: fix range check monotonicity for negative-seed recurrences
+
+Backport dotnet/runtime#138152 (ade30273bfbde4b57cd0a0a7375a6bcb11b22e9d).
+---
+diff --git a/src/coreclr/jit/rangecheck.cpp b/src/coreclr/jit/rangecheck.cpp
+--- a/src/coreclr/jit/rangecheck.cpp
++++ b/src/coreclr/jit/rangecheck.cpp
+@@ -50,6 +50,7 @@ RangeCheck::RangeCheck(Compiler* pCompiler)
+     : m_preferredBound(ValueNumStore::NoVN)
+     , m_pRangeMap(nullptr)
+     , m_pSearchPath(nullptr)
++    , m_pRejectNegativeSearchPath(nullptr)
+     , m_compiler(pCompiler)
+     , m_alloc(pCompiler->getAllocator(CMK_RangeCheck))
+     , m_nVisitBudget(MAX_VISIT_BUDGET)
+@@ -95,6 +96,20 @@ void RangeCheck::ClearSearchPath()
+     {
+         m_pSearchPath->RemoveAll();
+     }
++
++    if (m_pRejectNegativeSearchPath != nullptr)
++    {
++        m_pRejectNegativeSearchPath->RemoveAll();
++    }
++}
++
++RangeCheck::SearchPath* RangeCheck::GetRejectNegativeSearchPath()
++{
++    if (m_pRejectNegativeSearchPath == nullptr)
++    {
++        m_pRejectNegativeSearchPath = new (m_alloc) SearchPath(m_alloc);
++    }
++    return m_pRejectNegativeSearchPath;
+ }
+ 
+ // Get the length of the array vn, if it is new.
+@@ -392,20 +407,29 @@ bool RangeCheck::IsMonotonicallyIncreasing(GenTree* expr, bool rejectNegativeCon
+     }
+     m_nVisitBudget--;
+ 
+-    // Add hashtable entry for expr.
+-    bool alreadyPresent = GetSearchPath()->Set(expr, nullptr, SearchPath::Overwrite);
++    // Add hashtable entry for expr. A tree visited without rejectNegativeConst may
++    // still have a negative constant input, so track the two kinds of walks separately.
++    SearchPath* const searchPath     = rejectNegativeConst ? GetRejectNegativeSearchPath() : GetSearchPath();
++    bool              alreadyPresent = searchPath->Set(expr, nullptr, SearchPath::Overwrite);
+     if (alreadyPresent)
+     {
+         return true;
+     }
+ 
+     // Remove hashtable entry for expr when we exit the present scope.
+-    auto code = [this, expr] {
+-        GetSearchPath()->Remove(expr);
++    auto code = [searchPath, expr] {
++        searchPath->Remove(expr);
+     };
+     jitstd::utility::scoped_code<decltype(code)> finally(code);
+ 
+-    if (GetSearchPath()->GetCount() > MAX_SEARCH_DEPTH)
++    // Both search paths may have been consulted, so the recursion depth is their combined size.
++    unsigned depth = GetSearchPath()->GetCount();
++    if (HasRejectNegativeSearchPath())
++    {
++        depth += GetRejectNegativeSearchPath()->GetCount();
++    }
++
++    if (depth > MAX_SEARCH_DEPTH)
+     {
+         return false;
+     }
+@@ -440,7 +464,7 @@ bool RangeCheck::IsMonotonicallyIncreasing(GenTree* expr, bool rejectNegativeCon
+         for (GenTreePhi::Use& use : expr->AsPhi()->Uses())
+         {
+             // If the arg is already in the path, skip.
+-            if (GetSearchPath()->Lookup(use.GetNode()))
++            if (searchPath->Lookup(use.GetNode()))
+             {
+                 continue;
+             }
+diff --git a/src/coreclr/jit/rangecheck.h b/src/coreclr/jit/rangecheck.h
+--- a/src/coreclr/jit/rangecheck.h
++++ b/src/coreclr/jit/rangecheck.h
+@@ -996,6 +996,15 @@ class RangeCheck
+     void        ClearSearchPath();
+     SearchPath* m_pSearchPath;
+ 
++    // Separate search path for IsMonotonicallyIncreasing walks with rejectNegativeConst set,
++    // so that cycles visited without it are re-checked for negative constants.
++    SearchPath* GetRejectNegativeSearchPath();
++    bool        HasRejectNegativeSearchPath() const
++    {
++        return m_pRejectNegativeSearchPath != nullptr;
++    }
++    SearchPath* m_pRejectNegativeSearchPath;
++
+     Compiler*     m_compiler;
+     CompAllocator m_alloc;
+ 
+diff --git a/src/tests/JIT/Regression_ro_2/Runtime_133818.cs b/src/tests/JIT/Regression_ro_2/Runtime_133818.cs
+new file mode 100644
+--- /dev/null
++++ b/src/tests/JIT/Regression_ro_2/Runtime_133818.cs
+@@ -0,0 +1,46 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++namespace Runtime_133818;
++
++using System;
++using System.Runtime.CompilerServices;
++using Xunit;
++
++// x + y is not monotonically increasing when x starts negative, even though x and y
++// are each phis of a constant and a loop-carried value. Range check must keep the
++// bounds check for the index derived from x.
++public class Runtime_133818
++{
++    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
++    private static int Test(int[] arr, int n)
++    {
++        int sum = 0, x = -5, y = 0;
++        for (int c = 0; c < n; c++)
++        {
++            if (x >= 50 || y >= 50 || x < -1000 || y < -1000)
++            {
++                break;
++            }
++
++            int idx = x + 100;
++            if (idx >= arr.Length)
++            {
++                break;
++            }
++
++            sum += arr[idx];
++            int t = x + y;
++            y = x;
++            x = t;
++        }
++
++        return sum;
++    }
++
++    [Fact]
++    public static void TestEntryPoint()
++    {
++        Assert.Throws<IndexOutOfRangeException>(() => Test(new int[100], 8));
++    }
++}

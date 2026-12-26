@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <4759511+lolleko@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 19:40:55 +0000
+Subject: [PATCH] Use the general JSON converter for out parameters (dotnet/runtime#137807)
+
+---
+diff --git a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Object/ObjectConverterFactory.cs b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Object/ObjectConverterFactory.cs
+index a8b65fd..6768a7e 100644
+--- a/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Object/ObjectConverterFactory.cs
++++ b/src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Object/ObjectConverterFactory.cs
+@@ -58,6 +58,7 @@ namespace System.Text.Json.Serialization.Converters
+             else
+             {
+                 int parameterCount = parameters.Length;
++                bool hasOutParameter = false;
+ 
+                 foreach (ParameterInfo parameter in parameters)
+                 {
+@@ -65,6 +66,7 @@ namespace System.Text.Json.Serialization.Converters
+                     // and may reference unsupported types (e.g. Task).
+                     if (parameter.IsOut)
+                     {
++                        hasOutParameter = true;
+                         continue;
+                     }
+ 
+@@ -79,7 +81,7 @@ namespace System.Text.Json.Serialization.Converters
+                     JsonTypeInfo.ValidateType(parameterType);
+                 }
+ 
+-                if (parameterCount <= JsonConstants.UnboxedParameterCountThreshold)
++                if (parameterCount <= JsonConstants.UnboxedParameterCountThreshold && !hasOutParameter)
+                 {
+                     Type placeHolderType = JsonTypeInfo.ObjectType;
+                     Type[] typeArguments = new Type[JsonConstants.UnboxedParameterCountThreshold + 1];

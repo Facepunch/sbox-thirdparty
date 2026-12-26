@@ -1,0 +1,180 @@
+From e94a983982077208ea0217e8ea646d02f05d430f Mon Sep 17 00:00:00 2001
+From: Adam Perlin <adamp@nanosoft.com>
+Date: Thu, 29 Oct 2026 15:35:37 +0000
+Subject: [PATCH] JIT: Account for underflow in RangeCheck AddOverflows and MultiplyOverflows
+
+Backport dotnet/runtime#136496 (e94a983982077208ea0217e8ea646d02f05d430f).
+---
+diff --git a/src/coreclr/jit/rangecheck.cpp b/src/coreclr/jit/rangecheck.cpp
+--- a/src/coreclr/jit/rangecheck.cpp
++++ b/src/coreclr/jit/rangecheck.cpp
+@@ -2127,7 +2127,7 @@ Range RangeCheck::ComputeRangeForLocalDef(GenTreeLclVarCommon* lcl, bool monIncr
+ }
+ 
+ // Get the limit's maximum possible value.
+-bool RangeCheck::GetLimitMax(Limit& limit, int* pMax)
++bool RangeCheck::GetLimitMax(const Limit& limit, int* pMax)
+ {
+     int& max1 = *pMax;
+     switch (limit.type)
+@@ -2171,22 +2171,30 @@ bool RangeCheck::GetLimitMax(Limit& limit, int* pMax)
+     return true;
+ }
+ 
+-// Check if the arithmetic overflows.
+-bool RangeCheck::AddOverflows(Limit& limit1, Limit& limit2)
++// Get the limit's minimum possible value, or INT_MIN if it is not known.
++int RangeCheck::GetLimitMin(const Limit& limit)
+ {
+-    int max1;
+-    if (!GetLimitMax(limit1, &max1))
++    // $bnd is never negative, so "$bnd + cns" can't wrap and is at least cns when cns <= 0.
++    if (limit.IsConstant() || (limit.IsBinOpArray() && (limit.GetConstant() <= 0)))
+     {
+-        return true;
++        return limit.GetConstant();
+     }
++    return INT_MIN;
++}
+ 
++// Check if the arithmetic overflows.
++bool RangeCheck::AddOverflows(const Range& range1, const Range& range2)
++{
++    int max1;
+     int max2;
+-    if (!GetLimitMax(limit2, &max2))
++    if (!GetLimitMax(range1.UpperLimit(), &max1) || !GetLimitMax(range2.UpperLimit(), &max2) ||
++        IntAddOverflows(max1, max2))
+     {
+         return true;
+     }
+ 
+-    return IntAddOverflows(max1, max2);
++    // An underflow wraps to large values and invalidates the upper limit as well.
++    return IntAddOverflows(GetLimitMin(range1.LowerLimit()), GetLimitMin(range2.LowerLimit()));
+ }
+ 
+ // Check if the arithmetic overflows.
+@@ -2213,25 +2221,29 @@ bool RangeCheck::DoesBinOpOverflow(BasicBlock* block, GenTreeOp* binop, const Ra
+     GenTree* op1 = binop->gtGetOp1();
+     GenTree* op2 = binop->gtGetOp2();
+ 
+-    if (!GetSearchPath()->Lookup(op1) && ComputeDoesOverflow(block, op1, range))
++    // Get the cached ranges of op1
++    Range* op1Range = nullptr;
++    if (!GetRangeMap()->Lookup(op1, &op1Range))
+     {
+         return true;
+     }
+-
+-    if (!GetSearchPath()->Lookup(op2) && ComputeDoesOverflow(block, op2, range))
++    // Get the cached ranges of op2
++    Range* op2Range = nullptr;
++    if (!GetRangeMap()->Lookup(op2, &op2Range))
+     {
+         return true;
+     }
+ 
+-    // Get the cached ranges of op1
+-    Range* op1Range = nullptr;
+-    if (!GetRangeMap()->Lookup(op1, &op1Range))
++    // An overflow in an operand only matters for the range this binop used for it.
++    // A dependent range is passed as is: Widen assumes that nothing overflows.
++    const bool keepRange = range.LowerLimit().IsDependent() || range.UpperLimit().IsDependent();
++
++    if (!GetSearchPath()->Lookup(op1) && ComputeDoesOverflow(block, op1, keepRange ? range : *op1Range))
+     {
+         return true;
+     }
+-    // Get the cached ranges of op2
+-    Range* op2Range = nullptr;
+-    if (!GetRangeMap()->Lookup(op2, &op2Range))
++
++    if (!GetSearchPath()->Lookup(op2) && ComputeDoesOverflow(block, op2, keepRange ? range : *op2Range))
+     {
+         return true;
+     }
+@@ -2241,7 +2253,7 @@ bool RangeCheck::DoesBinOpOverflow(BasicBlock* block, GenTreeOp* binop, const Ra
+ 
+     if (binop->OperIs(GT_ADD))
+     {
+-        return AddOverflows(op1Range->UpperLimit(), op2Range->UpperLimit());
++        return AddOverflows(*op1Range, *op2Range);
+     }
+     if (binop->OperIs(GT_MUL))
+     {
+@@ -2286,9 +2298,9 @@ bool RangeCheck::DoesVarDefOverflow(BasicBlock* block, GenTreeLclVarCommon* lcl,
+     Range assertionRange = Range(Limit(Limit::keUnknown));
+     MergeAssertion(block, lcl, &assertionRange DEBUGARG(0));
+ 
+-    // But only if the range from the assertion is more strict than the global
+-    // range computed; otherwise we might still have used the def's value to
+-    // tighten the range of the global range. A dependent limit doesn't qualify:
++    // But only if the range from the assertion is at least as strict as the range
++    // assumed for the local by its user; otherwise we might still have used the def's
++    // value to tighten that range. A dependent limit doesn't qualify:
+     // Widen resolves it later assuming the defs don't overflow.
+     Range merged = RangeOps::Merge(range, assertionRange, false);
+     if (!range.LowerLimit().IsDependent() && !range.UpperLimit().IsDependent() &&
+diff --git a/src/coreclr/jit/rangecheck.h b/src/coreclr/jit/rangecheck.h
+--- a/src/coreclr/jit/rangecheck.h
++++ b/src/coreclr/jit/rangecheck.h
+@@ -942,10 +942,13 @@ class RangeCheck
+ 
+     // The maximum possible value of the given "limit". If such a value could not be determined
+     // return "false". For example: CORINFO_Array_MaxLength for array length.
+-    bool GetLimitMax(Limit& limit, int* pMax);
++    bool GetLimitMax(const Limit& limit, int* pMax);
+ 
+-    // Does the addition of the two limits overflow?
+-    bool AddOverflows(Limit& limit1, Limit& limit2);
++    // The minimum possible value of the given "limit", or INT_MIN if it could not be determined.
++    static int GetLimitMin(const Limit& limit);
++
++    // Does the addition of the two ranges overflow (or underflow)?
++    bool AddOverflows(const Range& range1, const Range& range2);
+ 
+     // Does the multiplication of the two limits overflow?
+     bool MultiplyOverflows(Limit& limit1, Limit& limit2);
+diff --git a/src/tests/JIT/Regression_ro_2/Runtime_133820.cs b/src/tests/JIT/Regression_ro_2/Runtime_133820.cs
+new file mode 100644
+--- /dev/null
++++ b/src/tests/JIT/Regression_ro_2/Runtime_133820.cs
+@@ -0,0 +1,37 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System;
++using System.Runtime.CompilerServices;
++using Xunit;
++
++public class Runtime_133820
++{
++    [Fact]
++    public static void TestEntryPoint()
++    {
++        Assert.Throws<IndexOutOfRangeException>(() => Test(int.MinValue));
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
++    private static int Test(int x)
++    {
++        int[] arr = new int[8];
++        for (int i = 0; i < arr.Length; i++)
++        {
++            arr[i] = i + 1;
++        }
++
++        if (x < int.MaxValue)
++        {
++            // For int.MinValue, the addition underflows and wraps to arr.Length.
++            int y = unchecked(x + (-2147483640));
++            if (y >= 0)
++            {
++                return arr[y];
++            }
++        }
++
++        return -1;
++    }
++}

@@ -1,0 +1,91 @@
+From 465dd2f5081299d1404be484a03e28836b80902c Mon Sep 17 00:00:00 2001
+From: Egor Bogatov <egorbo@gmail.com>
+Date: Sat, 10 Oct 2026 13:02:27 +0000
+Subject: [PATCH] JIT: require nonnegative bounds for symbolic range limits
+
+Backport dotnet/runtime#135457 (465dd2f5081299d1404be484a03e28836b80902c).
+---
+diff --git a/src/coreclr/jit/rangecheck.cpp b/src/coreclr/jit/rangecheck.cpp
+--- a/src/coreclr/jit/rangecheck.cpp
++++ b/src/coreclr/jit/rangecheck.cpp
+@@ -1309,7 +1309,9 @@ void RangeCheck::MergeEdgeAssertionsWorker(Compiler*                        comp
+                 ((boundCns != 0) && comp->vnStore->IsVNBinFuncWithConst(normalLclVN, VNF_ADD, &addOp, &addCns) &&
+                  (addOp == boundVN) && (addCns == boundCns));
+ 
+-            if (canUseCheckedBounds && (normalLclVN == curAssertion.GetOp1().GetVN()))
++            // A bound checked on another path need not be nonnegative here.
++            if (canUseCheckedBounds && (normalLclVN == curAssertion.GetOp1().GetVN()) &&
++                (curAssertion.GetOp2().IsVNNeverNegative() || (boundVN == preferredBoundVN)))
+             {
+                 cmpOper = Compiler::AssertionDsc::ToCompareOper(curAssertion.GetKind(), &isUnsigned);
+                 limit   = Limit(Limit::keBinOpArray, boundVN, boundCns);
+@@ -1330,7 +1332,9 @@ void RangeCheck::MergeEdgeAssertionsWorker(Compiler*                        comp
+                     limit = Limit(Limit::keConstant, comp->vnStore->ConstantValue<int>(curAssertion.GetOp1().GetVN()));
+                 }
+                 // Otherwise, report it as "normalLclVN <relop> some-other-checked-bound (op1.vn)".
+-                else if (canUseCheckedBounds && comp->vnStore->IsVNCheckedBound(curAssertion.GetOp1().GetVN()))
++                else if (canUseCheckedBounds && comp->vnStore->IsVNCheckedBound(curAssertion.GetOp1().GetVN()) &&
++                         (comp->vnStore->IsVNNeverNegative(curAssertion.GetOp1().GetVN()) ||
++                          (curAssertion.GetOp1().GetVN() == preferredBoundVN)))
+                 {
+                     // Since we are swapping the operands, we also need to swap the comparison operator
+                     cmpOper =
+@@ -1408,7 +1412,8 @@ void RangeCheck::MergeEdgeAssertionsWorker(Compiler*                        comp
+         else if (canUseCheckedBounds && curAssertion.KindIs(Compiler::OAK_EQUAL, Compiler::OAK_NOT_EQUAL) &&
+                  (curAssertion.GetOp1().GetVN() == normalLclVN) &&
+                  curAssertion.GetOp2().KindIs(Compiler::O2K_VN_ADD_CNS) && (curAssertion.GetOp2().GetCns() == 0) &&
+-                 comp->vnStore->IsVNCheckedBound(curAssertion.GetOp2().GetVN()))
++                 comp->vnStore->IsVNCheckedBound(curAssertion.GetOp2().GetVN()) &&
++                 (curAssertion.GetOp2().IsVNNeverNegative() || (curAssertion.GetOp2().GetVN() == preferredBoundVN)))
+         {
+             const ValueNum boundVN = curAssertion.GetOp2().GetVN();
+ 
+diff --git a/src/tests/JIT/Regression_ro_2/Runtime_133821.cs b/src/tests/JIT/Regression_ro_2/Runtime_133821.cs
+new file mode 100644
+--- /dev/null
++++ b/src/tests/JIT/Regression_ro_2/Runtime_133821.cs
+@@ -0,0 +1,44 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System;
++using System.Runtime.CompilerServices;
++using Xunit;
++
++public class Runtime_133821
++{
++    private static int s_sink;
++
++    [Fact]
++    public static void TestEntryPoint()
++    {
++        int[] array = new int[8];
++        Assert.Equal(0, Test(array, 4, 2, true));
++        Assert.Equal(0, Test(array, 4, 2, false));
++        Assert.Equal(-1, Test(array, 4, 8, false));
++        Assert.Throws<IndexOutOfRangeException>(() => Test(array, -5, -3, false));
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
++    private static int Test(int[] array, int length, int index, bool allocate)
++    {
++        if (allocate)
++        {
++            int[] temporary = new int[length];
++            s_sink = temporary[0];
++        }
++
++        int selectedIndex = 0;
++        if (index >= length)
++        {
++            selectedIndex = index;
++        }
++
++        if (selectedIndex < array.Length)
++        {
++            return array[selectedIndex];
++        }
++
++        return -1;
++    }
++}

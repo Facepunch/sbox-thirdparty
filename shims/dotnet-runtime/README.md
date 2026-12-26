@@ -27,6 +27,11 @@ The patches are `*.patch` files from `git format-patch`, applied in file name or
 | 0030 | Each Satori setting also has a runtime config name, `System.GC.Satori.<Name>`, so a host sets it where it sets the stock collector's, and `GC.GetConfigurationVariables()` lists it |
 | 0031–0033 | Satori reports what sbox's tools read: an allocation tick for every object of 100 KB or more, generation sizes in `GC.GetGCMemoryInfo`, and the last collection's heap size without waiting for the next collection |
 | 0034 | `ToFrozenSet` over a `HashSet<int>` that holds fewer items than its `Count` says, because another thread raced it, gives zeros for the missing ones rather than an earlier renter's data |
+| 0035–0046 | .NET 11 JIT, loader and crossgen2 backports. Each patch names the upstream change. 0041 keeps only the bounds assertion changes. |
+| 0047 | Check the length of formatted negative integers before writing |
+| 0048 | Use the general JSON constructor converter for output parameters |
+| 0049 | Require satellite cultures to be single path components |
+| 0050 | Probe large reflection argument buffers on Linux x64 |
 
 A runtime has one collector, chosen when it's built: with 0027–0033 it's Satori, and nothing
 at run time switches back. For the stock collector, build from a folder holding every patch but

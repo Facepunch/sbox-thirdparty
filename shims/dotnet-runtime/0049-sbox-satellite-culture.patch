@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <4759511+lolleko@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 19:40:55 +0000
+Subject: [PATCH] sbox: Keep satellite cultures to one directory component
+
+---
+diff --git a/src/coreclr/binder/assemblybindercommon.cpp b/src/coreclr/binder/assemblybindercommon.cpp
+index b95cd25..33c3e2f 100644
+--- a/src/coreclr/binder/assemblybindercommon.cpp
++++ b/src/coreclr/binder/assemblybindercommon.cpp
+@@ -44,6 +44,22 @@ namespace BINDER_SPACE
+ {
+     namespace
+     {
++        // A satellite culture is a single directory name, never a path.
++        bool IsSatelliteCulture(const SString& culture)
++        {
++            const WCHAR* name = culture.GetUnicode();
++            const COUNT_T length = culture.GetCount();
++            if ((length == 1 && name[0] == '.') || (length == 2 && name[0] == '.' && name[1] == '.'))
++                return false;
++
++            for (COUNT_T i = 0; i < length; i++)
++            {
++                if (name[i] == 0 || name[i] == '/' || name[i] == '\\' || name[i] == ':')
++                    return false;
++            }
++            return true;
++        }
++
+         //
+         // This defines the assembly equivalence relation
+         //
+@@ -346,6 +362,9 @@ namespace BINDER_SPACE
+ 
+         _ASSERTE(ppSystemAssembly != NULL);
+ 
++        if (!IsSatelliteCulture(cultureName))
++            return FUSION_E_INVALID_NAME;
++
+         // Satellite assembly's relative path
+         StackSString relativePath;
+ 
+@@ -716,6 +735,9 @@ namespace BINDER_SPACE
+ 
+             ReleaseHolder<Assembly> pAssembly;
+             SString fileName;
++            if (!IsSatelliteCulture(cultureRef))
++                return FUSION_E_INVALID_NAME;
++
+             CombinePath(fileName, cultureRef, fileName);
+             CombinePath(fileName, simpleNameRef, fileName);
+             fileName.Append(W(".dll"));

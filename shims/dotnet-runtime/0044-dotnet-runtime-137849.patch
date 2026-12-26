@@ -1,0 +1,126 @@
+From 1da9846aeb987b062282a73d195742c2b7ce1cbd Mon Sep 17 00:00:00 2001
+From: Egor Bogatov <egorbo@gmail.com>
+Date: Wed, 18 Nov 2026 23:43:13 +0000
+Subject: [PATCH] Honor [UnscopedRef] on properties in canValueClassInstancePointerEscape
+
+Backport dotnet/runtime#137849 (1da9846aeb987b062282a73d195742c2b7ce1cbd).
+---
+diff --git a/src/coreclr/tools/Common/JitInterface/CorInfoImpl.cs b/src/coreclr/tools/Common/JitInterface/CorInfoImpl.cs
+--- a/src/coreclr/tools/Common/JitInterface/CorInfoImpl.cs
++++ b/src/coreclr/tools/Common/JitInterface/CorInfoImpl.cs
+@@ -1178,7 +1178,18 @@ private bool canValueClassInstancePointerEscape(CORINFO_METHOD_STRUCT_* ftn)
+             if (!ModuleOptsIntoRefSafetyRules(ecmaMethod.Module, 11))
+                 return true;
+ 
+-            return ecmaMethod.HasCustomAttribute("System.Diagnostics.CodeAnalysis", "UnscopedRefAttribute");
++            if (ecmaMethod.HasCustomAttribute("System.Diagnostics.CodeAnalysis", "UnscopedRefAttribute"))
++                return true;
++
++            // C# emits [UnscopedRef] for properties on the property rather than on its accessors.
++            if (ecmaMethod.GetPropertyForAccessor() is PropertyPseudoDesc property)
++            {
++                MetadataReader reader = ecmaMethod.MetadataReader;
++                return !reader.GetCustomAttributeHandle(property.GetCustomAttributes,
++                    "System.Diagnostics.CodeAnalysis", "UnscopedRefAttribute").IsNil;
++            }
++
++            return false;
+         }
+ 
+         private static bool ModuleOptsIntoRefSafetyRules(EcmaModule module, int minVersion)
+diff --git a/src/coreclr/vm/jitinterface.cpp b/src/coreclr/vm/jitinterface.cpp
+--- a/src/coreclr/vm/jitinterface.cpp
++++ b/src/coreclr/vm/jitinterface.cpp
+@@ -6306,9 +6306,19 @@ bool CEEInfo::canValueClassInstancePointerEscape(CORINFO_METHOD_HANDLE ftn)
+ 
+     // ECMA augment III.1.7.7 allows making this escaping assumption based on
+     // RefSafetyRules and UnscopedRef attributes.
+-    if (pMD->GetModule()->OptsIntoRefSafetyRulesV11())
++    Module* pModule = pMD->GetModule();
++    if (pModule->OptsIntoRefSafetyRulesV11())
+     {
+-        result = (pMD->GetCustomAttribute(WellKnownAttribute::UnscopedRef, NULL, NULL) == S_OK);
++        mdMethodDef md = pMD->GetMemberDef();
++        result = (pModule->GetCustomAttribute(md, WellKnownAttribute::UnscopedRef, NULL, NULL) == S_OK);
++
++        // C# emits [UnscopedRef] for properties on the property rather than on its accessors.
++        mdProperty pd;
++        if (!result && IsMdSpecialName(pMD->GetAttrs()) &&
++            (pModule->GetMDImport()->GetPropertyInfoForMethodDef(md, &pd, NULL, NULL) == S_OK))
++        {
++            result = (pModule->GetCustomAttribute(pd, WellKnownAttribute::UnscopedRef, NULL, NULL) == S_OK);
++        }
+     }
+ 
+     EE_TO_JIT_TRANSITION();
+diff --git a/src/tests/JIT/Regression_ro_2/Runtime_137839.cs b/src/tests/JIT/Regression_ro_2/Runtime_137839.cs
+new file mode 100644
+--- /dev/null
++++ b/src/tests/JIT/Regression_ro_2/Runtime_137839.cs
+@@ -0,0 +1,66 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System;
++using System.Diagnostics.CodeAnalysis;
++using System.Runtime.CompilerServices;
++using Xunit;
++using TestLibrary;
++
++namespace Runtime_137839;
++
++public class Runtime_137839
++{
++    // Same as Runtime_122099, but [UnscopedRef] is on the property rather than on its getter.
++    [ActiveIssue("https://github.com/dotnet/runtime/issues/122099", typeof(PlatformDetection), nameof(PlatformDetection.IsMonoRuntime))]
++    [Fact]
++    public static int TestEntryPoint()
++    {
++        ref int r = ref EscapeRef();
++        r = 42;
++        Clobber();
++        return r == 42 ? 100 : 101;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
++    private static ref int EscapeRef()
++    {
++        Struct1 s = new Struct1 { Field = 7 };
++        return ref BoxedRefEscape(s);
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
++    private static ref int BoxedRefEscape(Struct1 x) => ref ((I1)x).Prop;
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static void Clobber()
++    {
++        Span<int> spam = stackalloc int[64];
++        for (int i = 0; i < spam.Length; i++)
++        {
++            spam[i] = unchecked((int)0xDEADBEEF);
++        }
++        if (spam[0] != unchecked((int)0xDEADBEEF))
++        {
++            throw new Exception();
++        }
++    }
++
++    public interface I1
++    {
++        [UnscopedRef]
++        ref int Prop { get; }
++    }
++
++    public struct Struct1 : I1
++    {
++        public int Field;
++
++        [UnscopedRef]
++        public ref int Prop
++        {
++            [MethodImpl(MethodImplOptions.NoInlining)]
++            get => ref Field;
++        }
++    }
++}

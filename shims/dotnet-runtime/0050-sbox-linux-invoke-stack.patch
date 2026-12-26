@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenz Junglas <4759511+lolleko@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 19:41:58 +0000
+Subject: [PATCH] sbox: Probe the reflection invocation stack on Linux x64
+
+---
+diff --git a/src/coreclr/vm/wks/CMakeLists.txt b/src/coreclr/vm/wks/CMakeLists.txt
+index 612b52a..b28ea96 100644
+--- a/src/coreclr/vm/wks/CMakeLists.txt
++++ b/src/coreclr/vm/wks/CMakeLists.txt
+@@ -4,6 +4,12 @@ if (CLR_CMAKE_TARGET_WIN32)
+   endif()
+ endif (CLR_CMAKE_TARGET_WIN32)
+ 
++# Probe large dynamic argument buffers without changing unrelated VM code.
++if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CLR_CMAKE_TARGET_ARCH_AMD64)
++    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../reflectioninvocation.cpp"
++                 APPEND PROPERTY COMPILE_OPTIONS -fstack-clash-protection)
++endif()
++
+ add_library_clr(cee_wks_core OBJECT ${VM_SOURCES_WKS} ${VM_SOURCES_WKS_ARCH_ASM})
+ add_library_clr(cee_wks OBJECT ${VM_SOURCES_WKS_SPECIAL})
+ add_library_clr(cee_wks_mergeable OBJECT ${VM_SOURCES_WKS_SPECIAL})
